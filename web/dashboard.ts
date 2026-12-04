@@ -1,16 +1,22 @@
-import { computed, createApp, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, createApp, onMounted, onUnmounted, reactive, ref, watch } from "vue";
+import {
+  ElAlert, ElEmpty, ElRadioButton, ElRadioGroup, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
+} from "element-plus";
+import "element-plus/dist/index.css";
 
 const format = new Intl.NumberFormat("ru", { maximumFractionDigits: 2 });
-const labels = { running: "Выполняется", done: "Завершено", failed: "Ошибка" };
-type Mode = "auto" | "cpu" | "gpu";
+const labels = { queued: "В очереди", running: "Выполняется", done: "Завершено", failed: "Ошибка" };
+type Mode = "auto" | "cpu" | "gpu" | "fpga" | "distributed";
 
 // Поля ответа FastAPI, которые панель показывает во время и после расчёта.
 interface JobSnapshot {
   job_id: string;
   status: keyof typeof labels;
+  queue_position: number | null;
   total_blocks: number;
   processed_blocks: number;
   counts: Record<string, number>;
+  worker_labels: Record<string, string>;
   elapsed_ms: number;
   cpu_time_ms: number;
   cpu_percent: number | null;
@@ -29,6 +35,25 @@ interface CpuSample {
 interface Devices {
   gpu: string | null;
   gpu_reason: string | null;
+  fpga_simulator: string | null;
+}
+
+interface Machine {
+  id: string;
+  nickname: string;
+  ip: string | null;
+  os: string;
+  backend: "local" | "cpu" | "gpu";
+  gpu: string | null;
+  online: boolean;
+  cpu_percent: number | null;
+  ram_percent: number | null;
+  last_seen_seconds: number;
+}
+
+interface MachinesSnapshot {
+  machines: Machine[];
+  agents_enabled: boolean;
 }
 
 function formatMetric(value: number | null | undefined, unit: string) {
@@ -44,7 +69,7 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return response.json();
 }
 
-createApp({
+const dashboard = createApp({
   setup() {
     // Vue обновляет форму, счётчики и метрики при изменении этих значений.
     const params = reactive({
@@ -59,10 +84,35 @@ createApp({
     const chart = ref<HTMLCanvasElement | null>(null);
     const chartScale = ref("");
     const samples: CpuSample[] = [];
+    const activeTab = ref("jobs");
+    const machineFilter = ref("all");
+    const machineState = ref<MachinesSnapshot | null>(null);
+    const machinesError = ref("");
+    const machines = computed(() => machineState.value?.machines ?? []);
+    const onlineCount = computed(() => machines.value.filter((machine) => machine.online).length);
+    const hasRemote = computed(() => machines.value.some((machine) => machine.id !== "local" && machine.online));
+    const visibleMachines = computed(() => machines.value.filter((machine) =>
+      machineFilter.value === "all" || machine.online === (machineFilter.value === "online")
+    ));
+    let machineTimer: number | undefined;
+
+    watch(() => params.mode, (mode) => {
+      if (mode === "fpga") Object.assign(params, { size: 1024, chunk_size: 256, repeats: 1 });
+      if (mode === "distributed") Object.assign(params, { size: 100_000, chunk_size: 5_000, repeats: 1 });
+    });
+
+    async function refreshMachines() {
+      try {
+        machineState.value = await request<MachinesSnapshot>("/machines");
+        machinesError.value = "";
+      } catch {
+        machinesError.value = "Связь с сервером потеряна. Показаны последние полученные данные.";
+      }
+    }
 
     function drawChart() {
       const canvas = chart.value;
-      if (!canvas) return;
+      if (!canvas || canvas.clientWidth === 0) return;
       const { width, height } = canvas.getBoundingClientRect();
       // Подстраиваем разрешение canvas под плотность пикселей экрана.
       const scale = window.devicePixelRatio || 1;
@@ -119,10 +169,10 @@ createApp({
         samples.length = 0;
         drawChart();
         showJob(submitted);
-        // Запрашиваем состояние по идентификатору, пока расчёт выполняется.
+        // Запрашиваем состояние своего задания, пока оно ждёт или выполняется.
         // Следующий опрос начинается после ответа на предыдущий.
         let current = submitted;
-        while (current.status === "running") {
+        while (current.status === "queued" || current.status === "running") {
           await new Promise((resolve) => setTimeout(resolve, 250));
           current = await request<JobSnapshot>(`/jobs/${submitted.job_id}`);
           showJob(current);
@@ -138,6 +188,8 @@ createApp({
     const resizeObserver = new ResizeObserver(drawChart);
     onMounted(async () => {
       if (chart.value) resizeObserver.observe(chart.value);
+      void refreshMachines();
+      machineTimer = window.setInterval(refreshMachines, 3000);
       try {
         devices.value = await request<Devices>("/devices");
         deviceStatus.value = devices.value.gpu ?? devices.value.gpu_reason ?? "GPU недоступен.";
@@ -145,11 +197,22 @@ createApp({
         deviceStatus.value = "Не удалось получить сведения об устройствах.";
       }
     });
-    onUnmounted(() => resizeObserver.disconnect());
+    onUnmounted(() => {
+      resizeObserver.disconnect();
+      window.clearInterval(machineTimer);
+    });
 
     return {
       params, job, devices, deviceStatus, error, busy, chart, chartScale,
-      format, labels, workers, formatMetric, startJob
+      format, labels, workers, formatMetric, startJob, activeTab, machineFilter,
+      machineState, machinesError, visibleMachines, machines, onlineCount, hasRemote
     };
   }
-}).mount("#dashboard");
+});
+
+for (const [name, component] of Object.entries({
+  ElAlert, ElEmpty, ElRadioButton, ElRadioGroup, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
+})) {
+  dashboard.component(name, component);
+}
+dashboard.mount("#dashboard");

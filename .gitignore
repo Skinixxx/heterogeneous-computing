@@ -16,3 +16,4 @@ __pycache__/
 /*.pdf
 /node_modules/
 /web/assets/dashboard.js
+/web/assets/dashboard.css
