@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Платформа вычислений</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 16px/1.5 system-ui, sans-serif;
+      color: #172534;
+      background: #edf2f5;
+      --border: #d7e0e7;
+      --muted: #4a5e70;
+      --accent: #006955;
+    }
+    * { box-sizing: border-box; }
+    [v-cloak] { display: none; }
+    body { margin: 0; }
+    header { background: #152938; color: #fff; padding: 2rem 1rem; }
+    header div, main { max-width: 62rem; margin-inline: auto; }
+    h1 { font-size: clamp(1.7rem, 5vw, 2.5rem); margin: 0; }
+    h2 { font-size: 1.15rem; margin: 0 0 1rem; }
+    header p { margin: .25rem 0 0; color: #d1dee7; }
+    main { padding: 1.5rem 1rem 2rem; }
+    section { padding: 1.2rem; border: 1px solid var(--border); border-radius: .75rem; background: #fff; }
+    form, .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; }
+    form { align-items: end; }
+    label { display: grid; gap: .3rem; font-size: .9rem; font-weight: 600; }
+    input, button { font: inherit; border-radius: .4rem; width: 100%; padding: .5rem .65rem; }
+    input { border: 1px solid #9aabbb; }
+    button { border: 1px solid transparent; background: var(--accent); color: #fff; font-weight: 650; cursor: pointer; }
+    button:disabled { background: #546b67; cursor: progress; }
+    :focus-visible { outline: 2px solid #087c65; outline-offset: 3px; }
+    .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }
+    .status, .muted { color: var(--muted); font-size: .875rem; }
+    .status { margin: .1rem 0 .45rem; }
+    .error { color: #9c2525; margin: .75rem 0 0; }
+    progress { width: 100%; height: .75rem; display: block; accent-color: var(--accent); }
+    table { width: 100%; margin-top: .75rem; border-collapse: collapse; }
+    th, td { padding: .4rem 0; border-bottom: 1px solid var(--border); text-align: left; }
+    th:last-child, td:last-child { text-align: right; }
+    td, dd { font-variant-numeric: tabular-nums; }
+    dl { margin: 0; }
+    dl div { background: #f0f5f7; border-radius: .4rem; padding: .5rem .65rem; }
+    dt { color: var(--muted); font-size: .875rem; }
+    dd { margin: .1rem 0 0; font-size: 1.2rem; font-weight: 650; }
+    figure { margin: 1rem 0 0; }
+    figcaption { display: flex; justify-content: space-between; gap: .5rem; }
+    canvas { display: block; width: 100%; height: 5rem; }
+    output { display: block; margin-top: .3rem; overflow-wrap: anywhere; font-family: ui-monospace, monospace; }
+    @media (max-width: 45rem) { .grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Платформа вычислений</h1>
+      <p>Сложение массивов с общей очередью блоков на CPU.</p>
+    </div>
+  </header>
+  <main id="dashboard" v-cloak>
+    <section>
+      <h2>Параметры расчёта</h2>
+      <form @submit.prevent="startJob">
+        <label>Размер массива
+          <input v-model.number="params.size" type="number" min="1" max="5000000" step="1" required>
+        </label>
+        <label>Размер блока
+          <input v-model.number="params.chunk_size" type="number" min="1" max="5000000" step="1" required>
+        </label>
+        <label>Число прогонов
+          <input v-model.number="params.repeats" type="number" min="1" max="200" step="1" required>
+        </label>
+        <button type="submit" :disabled="busy">Запустить</button>
+      </form>
+      <p v-if="error" class="error" role="alert">{{ error }}</p>
+    </section>
+    <div class="grid">
+      <section>
+        <h2>Ход расчёта</h2>
+        <p class="status" role="status">{{ job ? labels[job.status] : "Готов к запуску" }}</p>
+        <progress :value="job?.processed_blocks ?? 0" :max="job?.total_blocks ?? 1" aria-label="Обработанные блоки"></progress>
+        <p class="muted">{{ format.format(job?.processed_blocks ?? 0) }} из {{ format.format(job?.total_blocks ?? 0) }} блоков</p>
+        <table aria-label="Распределение блоков">
+          <thead><tr><th scope="col">Исполнитель</th><th scope="col">Блоки</th></tr></thead>
+          <tbody>
+            <tr v-for="name in workers" :key="name">
+              <th scope="row">{{ name }}</th><td>{{ format.format(job?.counts[name] ?? 0) }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-if="job?.verified != null" class="muted">
+          {{ job.verified ? "Сумма совпала с эталоном" : "Сумма отличается от эталона" }}
+        </p>
+        <div v-if="job?.result_preview">
+          <div class="muted">Первые элементы результата</div>
+          <output>{{ job.result_preview.join(", ") }}</output>
+        </div>
+      </section>
+      <section>
+        <h2>Ресурсы процесса</h2>
+        <dl class="metrics">
+          <div><dt>Загрузка CPU</dt><dd>{{ formatMetric(job?.cpu_percent, "%") }}</dd></div>
+          <div><dt>Память RSS</dt><dd>{{ formatMetric(job?.rss_mib, "МиБ") }}</dd></div>
+          <div><dt>Время расчёта</dt><dd>{{ formatMetric(job?.elapsed_ms, "мс") }}</dd></div>
+          <div><dt>Время CPU</dt><dd>{{ formatMetric(job?.cpu_time_ms, "мс") }}</dd></div>
+          <div><dt>Максимум RSS по замерам</dt><dd>{{ formatMetric(job?.peak_rss_mib, "МиБ") }}</dd></div>
+        </dl>
+        <figure>
+          <figcaption class="muted"><span>Загрузка CPU во времени</span><span>{{ chartScale }}</span></figcaption>
+          <canvas ref="chart" aria-label="График загрузки CPU" role="img"></canvas>
+        </figure>
+        <p class="muted">100% соответствует одному полностью занятому логическому ядру.</p>
+      </section>
+    </div>
+  </main>
+  <script type="importmap">
+    { "imports": { "vue": "/assets/vue.esm-browser.prod.js" } }
+  </script>
+  <script type="module" src="/assets/dashboard.js"></script>
+</body>
+</html>

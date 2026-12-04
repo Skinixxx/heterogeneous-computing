@@ -1,0 +1,12 @@
+{
+  "name": "heterogeneous-computing-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "vue": "3.5.40"
+  }
+}

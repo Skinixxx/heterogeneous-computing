@@ -1,0 +1,18 @@
+# Python
+/.venv/
+/venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Редактор и локальные настройки
+/.vscode/
+/.env
+/.env.*
+!/.env.example
+
+# Локальная методичка и вывод сборки
+/*.pdf
+/node_modules/
+/web/assets/dashboard.js
