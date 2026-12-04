@@ -71,6 +71,26 @@ def test_add_in_parallel_preserves_fractional_values():
     assert result.dtype == np.result_type(a, b)
 
 
+def test_add_in_parallel_calls_supplied_worker_for_each_block():
+    a = np.arange(10, dtype=np.int32)
+    b = a * 10
+    sizes = []
+    completed = []
+
+    def add_block(left, right):
+        sizes.append(len(left))
+        return left + right
+
+    result, counts = add_in_parallel(
+        a, b, chunk_size=4, workers={"GPU": add_block}, on_block_done=completed.append
+    )
+
+    assert verify_result(a, b, result)
+    assert sizes == [4, 4, 2]
+    assert counts == {"GPU": 3}
+    assert completed == ["GPU"] * 3
+
+
 @pytest.mark.parametrize("wrong_result", [[4, 7], [4], [[4, 6]]])
 def test_verify_result_rejects_wrong_values_or_shape(wrong_result):
     a = np.array([1, 2])

@@ -1,8 +1,8 @@
-import { createApp, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, createApp, onMounted, onUnmounted, reactive, ref } from "vue";
 
 const format = new Intl.NumberFormat("ru", { maximumFractionDigits: 2 });
 const labels = { running: "Выполняется", done: "Завершено", failed: "Ошибка" };
-const workers = ["CPU-1", "CPU-2"] as const;
+type Mode = "auto" | "cpu" | "gpu";
 
 // Поля ответа FastAPI, которые панель показывает во время и после расчёта.
 interface JobSnapshot {
@@ -10,7 +10,7 @@ interface JobSnapshot {
   status: keyof typeof labels;
   total_blocks: number;
   processed_blocks: number;
-  counts: Record<(typeof workers)[number], number>;
+  counts: Record<string, number>;
   elapsed_ms: number;
   cpu_time_ms: number;
   cpu_percent: number | null;
@@ -26,11 +26,16 @@ interface CpuSample {
   cpu: number;
 }
 
+interface Devices {
+  gpu: string | null;
+  gpu_reason: string | null;
+}
+
 function formatMetric(value: number | null | undefined, unit: string) {
   return value == null ? "—" : `${format.format(value)} ${unit}`;
 }
 
-async function requestJob(url: string, options?: RequestInit): Promise<JobSnapshot> {
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...options });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
@@ -42,8 +47,13 @@ async function requestJob(url: string, options?: RequestInit): Promise<JobSnapsh
 createApp({
   setup() {
     // Vue обновляет форму, счётчики и метрики при изменении этих значений.
-    const params = reactive({ size: 3_000_000, chunk_size: 5_000, repeats: 200 });
+    const params = reactive({
+      size: 3_000_000, chunk_size: 5_000, repeats: 200, mode: "auto" as Mode
+    });
     const job = ref<JobSnapshot | null>(null);
+    const devices = ref<Devices | null>(null);
+    const deviceStatus = ref("Проверяем GPU…");
+    const workers = computed(() => job.value ? Object.keys(job.value.counts) : ["CPU-1", "CPU-2"]);
     const error = ref("");
     const busy = ref(false);
     const chart = ref<HTMLCanvasElement | null>(null);
@@ -101,7 +111,7 @@ createApp({
       error.value = "";
       busy.value = true;
       try {
-        const submitted = await requestJob("/jobs", {
+        const submitted = await request<JobSnapshot>("/jobs", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(params)
@@ -114,7 +124,7 @@ createApp({
         let current = submitted;
         while (current.status === "running") {
           await new Promise((resolve) => setTimeout(resolve, 250));
-          current = await requestJob(`/jobs/${submitted.job_id}`);
+          current = await request<JobSnapshot>(`/jobs/${submitted.job_id}`);
           showJob(current);
         }
         if (current.error) throw new Error(current.error);
@@ -126,11 +136,20 @@ createApp({
     }
 
     const resizeObserver = new ResizeObserver(drawChart);
-    onMounted(() => {
+    onMounted(async () => {
       if (chart.value) resizeObserver.observe(chart.value);
+      try {
+        devices.value = await request<Devices>("/devices");
+        deviceStatus.value = devices.value.gpu ?? devices.value.gpu_reason ?? "GPU недоступен.";
+      } catch {
+        deviceStatus.value = "Не удалось получить сведения об устройствах.";
+      }
     });
     onUnmounted(() => resizeObserver.disconnect());
 
-    return { params, job, error, busy, chart, chartScale, format, labels, workers, formatMetric, startJob };
+    return {
+      params, job, devices, deviceStatus, error, busy, chart, chartScale,
+      format, labels, workers, formatMetric, startJob
+    };
   }
 }).mount("#dashboard");

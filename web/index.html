@@ -27,8 +27,8 @@
     form, .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; }
     form { align-items: end; }
     label { display: grid; gap: .3rem; font-size: .9rem; font-weight: 600; }
-    input, button { font: inherit; border-radius: .4rem; width: 100%; padding: .5rem .65rem; }
-    input { border: 1px solid #9aabbb; }
+    input, select, button { font: inherit; border-radius: .4rem; width: 100%; padding: .5rem .65rem; }
+    input, select { border: 1px solid #9aabbb; background: #fff; color: inherit; }
     button { border: 1px solid transparent; background: var(--accent); color: #fff; font-weight: 650; cursor: pointer; }
     button:disabled { background: #546b67; cursor: progress; }
     :focus-visible { outline: 2px solid #087c65; outline-offset: 3px; }
@@ -56,7 +56,7 @@
   <header>
     <div>
       <h1>Платформа вычислений</h1>
-      <p>Сложение массивов с общей очередью блоков на CPU.</p>
+      <p>Сложение массивов с общей очередью блоков для CPU и GPU.</p>
     </div>
   </header>
   <main id="dashboard" v-cloak>
@@ -72,8 +72,16 @@
         <label>Число прогонов
           <input v-model.number="params.repeats" type="number" min="1" max="200" step="1" required>
         </label>
+        <label>Режим
+          <select v-model="params.mode">
+            <option value="auto">Авто</option>
+            <option value="cpu">Только CPU</option>
+            <option value="gpu" :disabled="!devices?.gpu">Только GPU</option>
+          </select>
+        </label>
         <button type="submit" :disabled="busy">Запустить</button>
       </form>
+      <p class="muted" role="status">GPU · {{ deviceStatus }}</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </section>
     <div class="grid">

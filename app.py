@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 from time import perf_counter, process_time
+from typing import Literal
 from uuid import uuid4
 
 import numpy as np
@@ -14,7 +15,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from compute import verify_result
-from scheduler import add_in_parallel
+from gpu import detect_gpu
+from scheduler import CPU_WORKERS, add_in_parallel
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
 
 
 WEB = Path(__file__).with_name("web")
@@ -26,14 +33,15 @@ class JobRequest(BaseModel):
     size: int = Field(strict=True, gt=0, le=5_000_000)
     chunk_size: int = Field(strict=True, gt=0, le=5_000_000)
     repeats: int = Field(default=1, strict=True, gt=0, le=200)
+    mode: Literal["auto", "cpu", "gpu"] = "auto"
 
 
 @dataclass
 class Job:
     job_id: str
     total_blocks: int
+    counts: dict[str, int]
     status: str = "running"
-    counts: dict[str, int] = field(default_factory=lambda: {"CPU-1": 0, "CPU-2": 0})
     counts_lock: Lock = field(default_factory=Lock)
     elapsed_ms: float = 0
     cpu_time_ms: float = 0
@@ -69,7 +77,12 @@ class Job:
 
 
 def read_rss_mib():
-    """Читает объём физической памяти процесса в Linux."""
+    """Читает физическую память процесса через psutil или Linux /proc."""
+    if psutil is not None:
+        try:
+            return psutil.Process().memory_info().rss / (1024 ** 2)
+        except psutil.Error:
+            pass
     try:
         for line in Path("/proc/self/status").read_text().splitlines():
             if line.startswith("VmRSS:"):
@@ -79,19 +92,19 @@ def read_rss_mib():
     return None
 
 
-def calculate(request, job):
+def calculate(request, job, workers):
     a = np.arange(request.size, dtype=np.int32)
     b = a * 10
     for _ in range(request.repeats):
-        result, _ = add_in_parallel(a, b, request.chunk_size, on_block_done=job.block_done)
+        result, _ = add_in_parallel(a, b, request.chunk_size, workers=workers, on_block_done=job.block_done)
     return result[:10].tolist(), verify_result(a, b, result)
 
 
-async def run_job(request, job):
+async def run_job(request, job, workers):
     started = previous_time = perf_counter()
     initial_cpu = previous_cpu = process_time()
     job.rss_mib = job.peak_rss_mib = read_rss_mib()
-    calculation = asyncio.create_task(asyncio.to_thread(calculate, request, job))
+    calculation = asyncio.create_task(asyncio.to_thread(calculate, request, job, workers))
 
     while True:
         done, _ = await asyncio.wait({calculation}, timeout=0.25)
@@ -121,6 +134,7 @@ async def run_job(request, job):
 async def lifespan(application):
     application.state.jobs = {}
     application.state.job_task = None
+    application.state.gpu, application.state.gpu_reason = detect_gpu()
     yield
     if application.state.job_task is not None:
         await application.state.job_task
@@ -135,6 +149,12 @@ async def index():
     return FileResponse(WEB / "index.html")
 
 
+@app.get("/devices")
+async def get_devices():
+    gpu = app.state.gpu
+    return {"gpu": gpu.name if gpu is not None else None, "gpu_reason": app.state.gpu_reason}
+
+
 @app.post("/jobs", status_code=202)
 async def create_job(request: JobRequest, response: Response):
     total = ((request.size + request.chunk_size - 1) // request.chunk_size) * request.repeats
@@ -144,12 +164,20 @@ async def create_job(request: JobRequest, response: Response):
     jobs = app.state.jobs
     if any(job.status == "running" for job in jobs.values()):
         raise HTTPException(409, "Дождись завершения текущего расчёта.")
+
+    gpu = app.state.gpu
+    if request.mode == "gpu" and gpu is None:
+        raise HTTPException(503, app.state.gpu_reason)
+    workers = {} if request.mode == "gpu" else CPU_WORKERS.copy()
+    if request.mode != "cpu" and gpu is not None:
+        workers["GPU"] = gpu.add
+
     if len(jobs) >= 20:
         del jobs[next(iter(jobs))]
 
-    job = Job(uuid4().hex, total)
+    job = Job(uuid4().hex, total, dict.fromkeys(workers, 0))
     jobs[job.job_id] = job
-    app.state.job_task = asyncio.create_task(run_job(request, job))
+    app.state.job_task = asyncio.create_task(run_job(request, job, workers))
     response.headers["Location"] = f"/jobs/{job.job_id}"
     return job.snapshot()
 

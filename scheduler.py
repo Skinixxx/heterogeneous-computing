@@ -7,6 +7,9 @@ from compute import add_cpu
 from utils import Utils
 
 
+CPU_WORKERS = {"CPU-1": add_cpu, "CPU-2": add_cpu}
+
+
 def make_chunks(size, chunk_size):
     """Разбивает массив на диапазоны: начало включено, конец исключён."""
     if chunk_size <= 0:
@@ -27,10 +30,14 @@ def add_in_chunks(a, b, chunk_size):
     return result
 
 
-def add_in_parallel(a, b, chunk_size, *, on_block_done=None):
+def add_in_parallel(a, b, chunk_size, *, workers=None, on_block_done=None):
     """Складывает массивы через общую очередь и возвращает счётчики блоков."""
     if a.shape != b.shape:
         raise ValueError("Массивы должны иметь одинаковую форму")
+    if workers is None:
+        workers = CPU_WORKERS
+    if not workers:
+        raise ValueError("Нужен хотя бы один исполнитель")
 
     chunks = make_chunks(len(a), chunk_size)
     chunk_queue = Queue()
@@ -38,7 +45,7 @@ def add_in_parallel(a, b, chunk_size, *, on_block_done=None):
         chunk_queue.put(chunk)
     result = np.empty(a.shape, dtype=np.result_type(a, b))
 
-    def worker(name: str):
+    def worker(name, add_block):
         processed = 0
         while True:
             try:
@@ -46,16 +53,16 @@ def add_in_parallel(a, b, chunk_size, *, on_block_done=None):
             except Empty:
                 break
 
-            result[start:end] = add_cpu(a[start:end], b[start:end])
+            result[start:end] = add_block(a[start:end], b[start:end])
             processed += 1
             if on_block_done is not None:
                 on_block_done(name)
         return name, processed
 
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="CPU") as executor:
+    with ThreadPoolExecutor(max_workers=len(workers)) as executor:
         futures = [
-            executor.submit(worker, "CPU-1"),
-            executor.submit(worker, "CPU-2"),
+            executor.submit(worker, name, add_block)
+            for name, add_block in workers.items()
         ]
         counts = dict(future.result() for future in futures)
 
