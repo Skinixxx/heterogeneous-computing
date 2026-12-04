@@ -32,12 +32,17 @@ class BlockResult(BaseModel):
 
 @dataclass
 class Machine:
-    data: Heartbeat
-    ip: str | None
-    seen_at: float
+    data: Heartbeat | None = None
+    ip: str | None = None
+    seen_at: float | None = None
+    alias: str | None = None
+
+    @property
+    def nickname(self):
+        return self.alias or (self.data.nickname if self.data else "Агент")
 
     def online(self, now):
-        return now - self.seen_at < OFFLINE_AFTER
+        return self.seen_at is not None and now - self.seen_at < OFFLINE_AFTER
 
 
 @dataclass(frozen=True)

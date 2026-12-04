@@ -1,12 +1,25 @@
 import { computed, createApp, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import {
-  ElAlert, ElEmpty, ElRadioButton, ElRadioGroup, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
+  ElAlert, ElButton, ElDialog, ElEmpty, ElInput, ElMessageBox, ElOption, ElProgress, ElRadioButton,
+  ElRadioGroup, ElSelect, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
 } from "element-plus";
 import "element-plus/dist/index.css";
 
 const format = new Intl.NumberFormat("ru", { maximumFractionDigits: 2 });
 const labels = { queued: "В очереди", running: "Выполняется", done: "Завершено", failed: "Ошибка" };
+const statusTypes = { queued: "warning", running: "primary", done: "success", failed: "danger" } as const;
+const modeLabels = {
+  auto: "Авто", cpu: "Только CPU", gpu: "Только GPU", fpga: "FPGA · симуляция", distributed: "Удалённые машины"
+};
 type Mode = "auto" | "cpu" | "gpu" | "fpga" | "distributed";
+
+interface JobParameters {
+  size: number;
+  chunk_size: number;
+  repeats: number;
+  mode: Mode;
+  user_id: string;
+}
 
 // Поля ответа FastAPI, которые панель показывает во время и после расчёта.
 interface JobSnapshot {
@@ -25,6 +38,15 @@ interface JobSnapshot {
   result_preview: number[] | null;
   verified: boolean | null;
   error: string | null;
+  owner_name: string;
+  parameters: JobParameters;
+}
+
+interface UserProfile {
+  id: string;
+  name: string;
+  jobs: number;
+  active_jobs: number;
 }
 
 interface CpuSample {
@@ -42,13 +64,13 @@ interface Machine {
   id: string;
   nickname: string;
   ip: string | null;
-  os: string;
-  backend: "local" | "cpu" | "gpu";
+  os: string | null;
+  backend: "local" | "cpu" | "gpu" | null;
   gpu: string | null;
   online: boolean;
   cpu_percent: number | null;
   ram_percent: number | null;
-  last_seen_seconds: number;
+  last_seen_seconds: number | null;
 }
 
 interface MachinesSnapshot {
@@ -66,16 +88,34 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     const body = await response.json().catch(() => null);
     throw new Error(typeof body?.detail === "string" ? body.detail : "Проверь параметры расчёта.");
   }
-  return response.json();
+  return response.status === 204 ? undefined as T : response.json();
+}
+
+function jsonOptions(method: string, value: unknown): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) };
 }
 
 const dashboard = createApp({
   setup() {
     // Vue обновляет форму, счётчики и метрики при изменении этих значений.
-    const params = reactive({
-      size: 3_000_000, chunk_size: 5_000, repeats: 200, mode: "auto" as Mode
-    });
+    const defaults: JobParameters = {
+      size: 3_000_000, chunk_size: 5_000, repeats: 200, mode: "auto", user_id: "local"
+    };
+    const params = reactive({ ...defaults });
     const job = ref<JobSnapshot | null>(null);
+    const jobs = ref<JobSnapshot[]>([]);
+    const users = ref<UserProfile[]>([]);
+    const jobFilter = ref("");
+    const editingJob = ref<string | null>(null);
+    const visibleJobs = computed(() => jobs.value.filter((row) =>
+      !jobFilter.value || row.parameters.user_id === jobFilter.value
+    ));
+    const queueCounts = computed(() => ({
+      running: jobs.value.filter((row) => row.status === "running").length,
+      queued: jobs.value.filter((row) => row.status === "queued").length,
+      users: new Set(jobs.value.filter((row) => row.status === "running" || row.status === "queued")
+        .map((row) => row.parameters.user_id)).size
+    }));
     const devices = ref<Devices | null>(null);
     const deviceStatus = ref("Проверяем GPU…");
     const workers = computed(() => job.value ? Object.keys(job.value.counts) : ["CPU-1", "CPU-2"]);
@@ -88,15 +128,26 @@ const dashboard = createApp({
     const machineFilter = ref("all");
     const machineState = ref<MachinesSnapshot | null>(null);
     const machinesError = ref("");
+    const usersError = ref("");
+    const entityOpen = ref(false);
+    const entity = reactive({ resource: "users" as "users" | "machines", key: "", name: "", uuid: "" });
+    const entityError = ref("");
+    const entityBusy = ref(false);
+    const entityTitle = computed(() => entity.resource === "users"
+      ? (entity.key ? "Переименовать пользователя" : "Добавить пользователя")
+      : (entity.key ? "Переименовать машину" : "Добавить машину"));
     const machines = computed(() => machineState.value?.machines ?? []);
     const onlineCount = computed(() => machines.value.filter((machine) => machine.online).length);
     const hasRemote = computed(() => machines.value.some((machine) => machine.id !== "local" && machine.online));
     const visibleMachines = computed(() => machines.value.filter((machine) =>
       machineFilter.value === "all" || machine.online === (machineFilter.value === "online")
     ));
-    let machineTimer: number | undefined;
+    let catalogueTimer: number | undefined;
+    let jobTimer: number | undefined;
+    let readingJobs = false;
 
     watch(() => params.mode, (mode) => {
+      if (editingJob.value) return;
       if (mode === "fpga") Object.assign(params, { size: 1024, chunk_size: 256, repeats: 1 });
       if (mode === "distributed") Object.assign(params, { size: 100_000, chunk_size: 5_000, repeats: 1 });
     });
@@ -107,6 +158,96 @@ const dashboard = createApp({
         machinesError.value = "";
       } catch {
         machinesError.value = "Связь с сервером потеряна. Показаны последние полученные данные.";
+      }
+    }
+
+    async function refreshUsers() {
+      try {
+        users.value = await request<UserProfile[]>("/users");
+        usersError.value = "";
+        if (!users.value.some((user) => user.id === params.user_id)) params.user_id = "local";
+        if (jobFilter.value && !users.value.some((user) => user.id === jobFilter.value)) jobFilter.value = "";
+      } catch {
+        usersError.value = "Не удалось обновить список пользователей.";
+      }
+    }
+
+    async function refreshJobs() {
+      if (readingJobs) return;
+      readingJobs = true;
+      try {
+        jobs.value = await request<JobSnapshot[]>("/jobs");
+        if (job.value) {
+          const current = jobs.value.find((row) => row.job_id === job.value?.job_id);
+          if (current) showJob(current);
+          else job.value = null;
+        }
+      } catch {
+        // Сохраняем последнюю загруженную очередь до восстановления связи.
+      } finally {
+        readingJobs = false;
+      }
+    }
+
+    function showUserForm(user?: UserProfile) {
+      Object.assign(entity, { resource: "users", key: user?.id ?? "", name: user?.name ?? "", uuid: "" });
+      entityError.value = "";
+      entityOpen.value = true;
+    }
+
+    function showMachineForm(machine?: Machine) {
+      Object.assign(entity, { resource: "machines", key: machine?.id ?? "", name: machine?.nickname ?? "", uuid: "" });
+      entityError.value = "";
+      entityOpen.value = true;
+    }
+
+    async function saveEntity() {
+      if (entityBusy.value) return;
+      entityError.value = "";
+      if (!entity.name.trim()) {
+        entityError.value = "Заполни имя.";
+        return;
+      }
+      if (entity.resource === "machines" && !entity.key &&
+          !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(entity.uuid.trim())) {
+        entityError.value = "Укажи UUID машины в формате xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.";
+        return;
+      }
+      entityBusy.value = true;
+      try {
+        const path = "/" + entity.resource + (entity.key ? "/" + entity.key : "");
+        const data = entity.resource === "users" ? { name: entity.name } :
+          { nickname: entity.name, ...(entity.key ? {} : { id: entity.uuid.trim() }) };
+        await request(path, jsonOptions(entity.key ? "PATCH" : "POST", data));
+        entityOpen.value = false;
+        if (entity.resource === "users") await Promise.all([refreshUsers(), refreshJobs()]);
+        else await refreshMachines();
+      } catch (failure) {
+        entityError.value = failure instanceof Error ? failure.message : "Ошибка запроса.";
+      } finally {
+        entityBusy.value = false;
+      }
+    }
+
+    async function removeEntity(resource: "jobs" | "users" | "machines", id: string, prompt: string) {
+      try {
+        await ElMessageBox.confirm(prompt, "Подтверди удаление", {
+          confirmButtonText: "Удалить", cancelButtonText: "Отмена", type: "warning"
+        });
+      } catch {
+        return;
+      }
+      const notice = resource === "users" ? usersError : resource === "machines" ? machinesError : error;
+      notice.value = "";
+      try {
+        await request<void>(`/${resource}/${id}`, { method: "DELETE" });
+        if (resource === "machines") await refreshMachines();
+        else {
+          if (resource === "jobs" && id === editingJob.value) cancelJobEdit();
+          await Promise.all([refreshUsers(), refreshJobs()]);
+        }
+      } catch (failure) {
+        notice.value = failure instanceof Error ? failure.message : "Ошибка запроса.";
       }
     }
 
@@ -147,6 +288,10 @@ const dashboard = createApp({
     }
 
     function showJob(snapshot: JobSnapshot) {
+      if (job.value?.job_id !== snapshot.job_id) {
+        samples.length = 0;
+        drawChart();
+      }
       job.value = snapshot;
       // Сервер иногда возвращает тот же замер. Сохраняем только новые точки за 15 секунд.
       if (snapshot.cpu_percent != null && samples.at(-1)?.time !== snapshot.elapsed_ms) {
@@ -156,28 +301,35 @@ const dashboard = createApp({
       }
     }
 
+    function editQueuedJob(row: JobSnapshot) {
+      editingJob.value = row.job_id;
+      Object.assign(params, row.parameters);
+      error.value = "";
+    }
+
+    function cancelJobEdit() {
+      const user_id = params.user_id;
+      Object.assign(params, defaults, { user_id });
+      editingJob.value = null;
+    }
+
+    function useProfile(profile: UserProfile) {
+      cancelJobEdit();
+      params.user_id = profile.id;
+      activeTab.value = "jobs";
+    }
+
     async function startJob() {
       if (busy.value) return;
       error.value = "";
       busy.value = true;
       try {
-        const submitted = await request<JobSnapshot>("/jobs", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(params)
-        });
-        samples.length = 0;
-        drawChart();
+        const id = editingJob.value;
+        const submitted = await request<JobSnapshot>(id ? `/jobs/${id}` : "/jobs",
+          jsonOptions(id ? "PATCH" : "POST", params));
+        editingJob.value = null;
         showJob(submitted);
-        // Запрашиваем состояние своего задания, пока оно ждёт или выполняется.
-        // Следующий опрос начинается после ответа на предыдущий.
-        let current = submitted;
-        while (current.status === "queued" || current.status === "running") {
-          await new Promise((resolve) => setTimeout(resolve, 250));
-          current = await request<JobSnapshot>(`/jobs/${submitted.job_id}`);
-          showJob(current);
-        }
-        if (current.error) throw new Error(current.error);
+        await Promise.all([refreshJobs(), refreshUsers()]);
       } catch (failure) {
         error.value = failure instanceof Error ? failure.message : "Ошибка запроса.";
       } finally {
@@ -189,7 +341,10 @@ const dashboard = createApp({
     onMounted(async () => {
       if (chart.value) resizeObserver.observe(chart.value);
       void refreshMachines();
-      machineTimer = window.setInterval(refreshMachines, 3000);
+      void refreshUsers();
+      void refreshJobs();
+      catalogueTimer = window.setInterval(() => { void refreshMachines(); void refreshUsers(); }, 3000);
+      jobTimer = window.setInterval(refreshJobs, 500);
       try {
         devices.value = await request<Devices>("/devices");
         deviceStatus.value = devices.value.gpu ?? devices.value.gpu_reason ?? "GPU недоступен.";
@@ -199,19 +354,24 @@ const dashboard = createApp({
     });
     onUnmounted(() => {
       resizeObserver.disconnect();
-      window.clearInterval(machineTimer);
+      window.clearInterval(catalogueTimer);
+      window.clearInterval(jobTimer);
     });
 
     return {
       params, job, devices, deviceStatus, error, busy, chart, chartScale,
       format, labels, workers, formatMetric, startJob, activeTab, machineFilter,
-      machineState, machinesError, visibleMachines, machines, onlineCount, hasRemote
+      machineState, machinesError, visibleMachines, machines, onlineCount, hasRemote,
+      jobs, users, jobFilter, visibleJobs, queueCounts, statusTypes, modeLabels, usersError,
+      editingJob, editQueuedJob, cancelJobEdit, showJob, useProfile, removeEntity,
+      entityOpen, entity, entityTitle, entityError, entityBusy, showUserForm, showMachineForm, saveEntity
     };
   }
 });
 
 for (const [name, component] of Object.entries({
-  ElAlert, ElEmpty, ElRadioButton, ElRadioGroup, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
+  ElAlert, ElButton, ElDialog, ElEmpty, ElInput, ElOption, ElProgress, ElRadioButton, ElRadioGroup,
+  ElSelect, ElTabPane, ElTabs, ElTable, ElTableColumn, ElTag
 })) {
   dashboard.component(name, component);
 }

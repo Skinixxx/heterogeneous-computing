@@ -8,14 +8,14 @@ from hmac import compare_digest
 from pathlib import Path
 from threading import Lock
 from time import monotonic, perf_counter, process_time
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from compute import verify_result
 from fpga import detect_fpga_simulator
@@ -33,7 +33,22 @@ WEB = Path(__file__).with_name("web")
 MAX_BLOCKS = 250_000
 MAX_ACTIVE_JOBS = 8
 MAX_SAVED_JOBS = 20
+DEFAULT_USER = "local"
 logger = logging.getLogger(__name__)
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
+
+
+class UserProfile(BaseModel):
+    name: Name
+
+
+class MachineName(BaseModel):
+    nickname: Name
+
+
+class MachineCreate(MachineName):
+    id: UUID
 
 
 class JobRequest(BaseModel):
@@ -41,6 +56,7 @@ class JobRequest(BaseModel):
     chunk_size: int = Field(strict=True, gt=0, le=5_000_000)
     repeats: int = Field(default=1, strict=True, gt=0, le=200)
     mode: Literal["auto", "cpu", "gpu", "fpga", "distributed"] = "auto"
+    user_id: str = DEFAULT_USER
 
 
 @dataclass
@@ -49,6 +65,8 @@ class Job:
     total_blocks: int
     counts: dict[str, int]
     status: str = "queued"
+    request: JobRequest | None = None
+    workers: dict = field(default_factory=dict)
     counts_lock: Lock = field(default_factory=Lock)
     worker_labels: dict[str, str] = field(default_factory=dict)
     elapsed_ms: float = 0
@@ -86,6 +104,7 @@ class Job:
             "result_preview": self.result_preview,
             "verified": self.verified,
             "error": self.error,
+            "parameters": self.request,
         }
 
 
@@ -168,34 +187,38 @@ async def run_distributed_job(request, job):
 async def process_jobs(queue):
     # Один расчёт за раз: задания используют общий GPU и общие метрики процесса.
     while True:
-        entry = await queue.get()
+        job = await queue.get()
         try:
-            if entry is None:
+            if job is None:
                 return
-            request, job, workers = entry
-            if request.mode == "distributed":
-                await run_distributed_job(request, job)
+            if job.status == "cancelled":
+                continue
+            if job.request.mode == "distributed":
+                await run_distributed_job(job.request, job)
             else:
-                await run_job(request, job, workers)
+                await run_job(job.request, job, job.workers)
         finally:
             queue.task_done()
 
 
 @asynccontextmanager
 async def lifespan(application):
-    queue = asyncio.Queue()
+    queue = asyncio.Queue(maxsize=MAX_SAVED_JOBS)
     application.state.jobs = {}
+    application.state.users = {DEFAULT_USER: UserProfile(name="Локальный пользователь")}
     application.state.job_queue = queue
     application.state.gpu, application.state.gpu_reason = detect_gpu()
     application.state.fpga = detect_fpga_simulator()
     application.state.machines = {}
+    application.state.removed_machines = set()
+    application.state.local_nickname = platform.node() or "Локальный сервер"
     application.state.distributed_run = None
     application.state.agent_token = os.environ.get("HETERO_AGENT_TOKEN")
     runner = asyncio.create_task(process_jobs(queue))
     try:
         yield
     finally:
-        queue.put_nowait(None)
+        await queue.put(None)
         await runner
 
 
@@ -224,7 +247,7 @@ async def get_machines():
     now = monotonic()
     gpu = app.state.gpu
     local = {
-        "id": "local", "nickname": platform.node(), "os": platform.system(),
+        "id": "local", "nickname": app.state.local_nickname, "os": platform.system(),
         "ip": None, "online": True, "backend": "local",
         "gpu": gpu.name if gpu is not None else None,
         "cpu_percent": psutil.cpu_percent() if psutil is not None else None,
@@ -233,12 +256,106 @@ async def get_machines():
     }
     machines = [
         {
-            "id": machine_id, **machine.data.model_dump(), "ip": machine.ip,
-            "online": machine.online(now), "last_seen_seconds": int(now - machine.seen_at),
+            "id": machine_id,
+            "os": None if machine.data is None else machine.data.os,
+            "backend": None if machine.data is None else machine.data.backend,
+            "gpu": None if machine.data is None else machine.data.gpu,
+            "cpu_percent": None if machine.data is None else machine.data.cpu_percent,
+            "ram_percent": None if machine.data is None else machine.data.ram_percent,
+            "nickname": machine.nickname, "ip": machine.ip,
+            "online": machine.online(now),
+            "last_seen_seconds": None if machine.seen_at is None else int(now - machine.seen_at),
         }
         for machine_id, machine in app.state.machines.items()
     ]
     return {"machines": [local, *machines], "agents_enabled": bool(app.state.agent_token)}
+
+
+@app.post("/machines", status_code=201)
+async def add_machine(machine: MachineCreate):
+    machines = app.state.machines
+    if machine.id in machines:
+        raise HTTPException(409, "Машина с таким UUID уже есть.")
+    if len(machines) >= 64:
+        raise HTTPException(429, "Достигнут предел зарегистрированных агентов.")
+    machines[machine.id] = Machine(alias=machine.nickname)
+    app.state.removed_machines.discard(machine.id)
+    return {"id": machine.id, "nickname": machine.nickname}
+
+
+@app.get("/machines/{machine_id}")
+async def get_machine(machine_id: UUID | Literal["local"]):
+    machines = (await get_machines())["machines"]
+    machine = next((row for row in machines if row["id"] == machine_id), None)
+    if machine is None:
+        raise HTTPException(404, "Машина не найдена.")
+    return machine
+
+
+@app.patch("/machines/{machine_id}")
+async def rename_machine(machine_id: UUID | Literal["local"], name: MachineName):
+    if machine_id == "local":
+        app.state.local_nickname = name.nickname
+    else:
+        machine = app.state.machines.get(machine_id)
+        if machine is None:
+            raise HTTPException(404, "Машина не найдена.")
+        machine.alias = name.nickname
+    return {"id": machine_id, "nickname": name.nickname}
+
+
+@app.delete("/machines/{machine_id}", status_code=204)
+async def delete_machine(machine_id: UUID):
+    if machine_id not in app.state.machines:
+        raise HTTPException(404, "Машина не найдена.")
+    del app.state.machines[machine_id]
+    app.state.removed_machines.add(machine_id)
+
+
+def user_info(user_id):
+    profile = app.state.users.get(user_id)
+    if profile is None:
+        raise HTTPException(404, "Пользователь не найден.")
+    jobs = [job for job in app.state.jobs.values() if job.request.user_id == user_id]
+    return {
+        "id": user_id, "name": profile.name,
+        "jobs": len(jobs),
+        "active_jobs": sum(job.status in ("queued", "running") for job in jobs),
+    }
+
+
+@app.get("/users")
+async def get_users():
+    return [user_info(user_id) for user_id in app.state.users]
+
+
+@app.post("/users", status_code=201)
+async def add_user(profile: UserProfile):
+    user_id = uuid4().hex
+    app.state.users[user_id] = profile
+    return user_info(user_id)
+
+
+@app.get("/users/{user_id}")
+async def get_user(user_id: str):
+    return user_info(user_id)
+
+
+@app.patch("/users/{user_id}")
+async def rename_user(user_id: str, profile: UserProfile):
+    user_info(user_id)
+    app.state.users[user_id] = profile
+    return user_info(user_id)
+
+
+@app.delete("/users/{user_id}", status_code=204)
+async def delete_user(user_id: str):
+    profile = user_info(user_id)
+    if user_id == DEFAULT_USER:
+        raise HTTPException(409, "Системный профиль можно переименовать.")
+    if profile["jobs"]:
+        raise HTTPException(409, "Сначала удали задания этого пользователя.")
+    del app.state.users[user_id]
 
 
 def authorize_agent(authorization: str = Header(default="")):
@@ -251,6 +368,8 @@ def authorize_agent(authorization: str = Header(default="")):
 
 @app.put("/agents/{machine_id}/heartbeat", status_code=204, dependencies=[Depends(authorize_agent)])
 async def heartbeat(machine_id: UUID, data: Heartbeat, request: Request):
+    if machine_id in app.state.removed_machines:
+        raise HTTPException(403, "Этот агент удалён. Добавь его UUID снова во вкладке «Машины».")
     machines = app.state.machines
     now = monotonic()
     if machine_id not in machines and len(machines) >= 64:
@@ -258,7 +377,10 @@ async def heartbeat(machine_id: UUID, data: Heartbeat, request: Request):
         if offline is None:
             raise HTTPException(429, "Достигнут предел зарегистрированных агентов.")
         del machines[offline]
-    machines[machine_id] = Machine(data, request.client.host if request.client else None, now)
+    machine = machines.setdefault(machine_id, Machine())
+    machine.data = data
+    machine.ip = request.client.host if request.client else None
+    machine.seen_at = now
 
 
 @app.post("/agents/{machine_id}/claim", dependencies=[Depends(authorize_agent)])
@@ -276,15 +398,16 @@ async def complete_block(machine_id: UUID, result: BlockResult):
     run = app.state.distributed_run
     machine = app.state.machines.get(machine_id)
     try:
-        accepted = run and machine and run.complete(machine_id, machine.data.nickname, result, monotonic())
+        accepted = run and machine and run.complete(machine_id, machine.nickname, result, monotonic())
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     if not accepted:
         raise HTTPException(409, "Блок уже завершён или срок аренды истёк.")
 
 
-@app.post("/jobs", status_code=202)
-async def create_job(request: JobRequest, response: Response):
+def prepare_job(request):
+    if request.user_id not in app.state.users:
+        raise HTTPException(404, "Пользователь не найден.")
     total = ((request.size + request.chunk_size - 1) // request.chunk_size) * request.repeats
     if total > MAX_BLOCKS:
         raise HTTPException(422, "Слишком много блоков. Увеличь размер блока или уменьши число повторов.")
@@ -296,7 +419,6 @@ async def create_job(request: JobRequest, response: Response):
     if request.mode == "fpga" and (request.size * request.repeats > 100_000 or total > 100):
         raise HTTPException(422, "Для симуляции FPGA допустимо до 100 блоков и 100 000 элементов за запуск.")
 
-    jobs = app.state.jobs
     gpu = app.state.gpu
     if request.mode == "gpu" and gpu is None:
         raise HTTPException(503, app.state.gpu_reason)
@@ -307,21 +429,52 @@ async def create_job(request: JobRequest, response: Response):
         if app.state.fpga is None:
             raise HTTPException(503, "Для симуляции FPGA установи Icarus Verilog.")
         workers["FPGA · симуляция"] = app.state.fpga.add
+    return total, workers
 
+
+def job_snapshot(job, position=None):
+    return {
+        **job.snapshot(queue_position=position),
+        "owner_name": app.state.users[job.request.user_id].name,
+    }
+
+
+@app.get("/jobs")
+async def list_jobs(user_id: str | None = None):
+    pending = []
+    finished = []
+    position = 0
+    for job in app.state.jobs.values():
+        if job.status == "queued":
+            position += 1
+        if user_id is not None and job.request.user_id != user_id:
+            continue
+        snapshot = job_snapshot(job, position if job.status == "queued" else None)
+        if job.status in ("running", "queued"):
+            pending.append(snapshot)
+        else:
+            finished.append(snapshot)
+    return pending + list(reversed(finished))
+
+
+@app.post("/jobs", status_code=202)
+async def create_job(request: JobRequest, response: Response):
+    total, workers = prepare_job(request)
+    jobs = app.state.jobs
     waiting = sum(job.status == "queued" for job in jobs.values())
     running = any(job.status == "running" for job in jobs.values())
-    if waiting + running >= MAX_ACTIVE_JOBS:
+    if waiting + running >= MAX_ACTIVE_JOBS or app.state.job_queue.full():
         raise HTTPException(429, "Очередь заполнена. Попробуй снова после завершения одного из заданий.")
 
     if len(jobs) >= MAX_SAVED_JOBS:
         finished_id = next(job_id for job_id, job in jobs.items() if job.status in ("done", "failed"))
         del jobs[finished_id]
 
-    job = Job(uuid4().hex, total, dict.fromkeys(workers, 0))
+    job = Job(uuid4().hex, total, dict.fromkeys(workers, 0), request=request, workers=workers)
     jobs[job.job_id] = job
-    app.state.job_queue.put_nowait((request, job, workers))
+    app.state.job_queue.put_nowait(job)
     response.headers["Location"] = f"/jobs/{job.job_id}"
-    return job.snapshot(queue_position=waiting + 1)
+    return job_snapshot(job, waiting + 1)
 
 
 @app.get("/jobs/{job_id}")
@@ -337,5 +490,31 @@ async def get_job(job_id: str):
                 break
             if previous.status == "queued":
                 position += 1
-        return job.snapshot(queue_position=position)
-    return job.snapshot()
+        return job_snapshot(job, position)
+    return job_snapshot(job)
+
+
+@app.patch("/jobs/{job_id}")
+async def edit_job(job_id: str, request: JobRequest):
+    job = app.state.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Задание не найдено.")
+    if job.status != "queued":
+        raise HTTPException(409, "Изменить можно только задание в очереди.")
+    total, workers = prepare_job(request)
+    job.request = request
+    job.workers = workers
+    job.total_blocks = total
+    job.counts = dict.fromkeys(workers, 0)
+    return await get_job(job_id)
+
+
+@app.delete("/jobs/{job_id}", status_code=204)
+async def delete_job(job_id: str):
+    job = app.state.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Задание не найдено.")
+    if job.status == "running":
+        raise HTTPException(409, "Дождись завершения расчёта.")
+    job.status = "cancelled"
+    del app.state.jobs[job_id]

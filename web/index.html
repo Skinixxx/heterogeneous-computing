@@ -14,12 +14,13 @@
       --border: #d7e0e7;
       --muted: #4a5e70;
       --accent: #006955;
+      --el-color-primary: #006955;
     }
     * { box-sizing: border-box; }
     [v-cloak] { display: none; }
     body { margin: 0; }
     header { background: #152938; color: #fff; padding: 2rem 1rem; }
-    header div, main { max-width: 62rem; margin-inline: auto; }
+    header div, main { max-width: 74rem; margin-inline: auto; }
     h1 { font-size: clamp(1.7rem, 5vw, 2.5rem); margin: 0; }
     h2 { font-size: 1.15rem; margin: 0 0 1rem; }
     header p { margin: .25rem 0 0; color: #d1dee7; }
@@ -28,10 +29,8 @@
     form, .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; }
     form { align-items: end; }
     label { display: grid; gap: .3rem; font-size: .9rem; font-weight: 600; }
-    input, select, button { font: inherit; border-radius: .4rem; width: 100%; padding: .5rem .65rem; }
-    input, select { border: 1px solid #9aabbb; background: #fff; color: inherit; }
-    button { border: 1px solid transparent; background: var(--accent); color: #fff; font-weight: 650; cursor: pointer; }
-    button:disabled { background: #546b67; cursor: progress; }
+    .job-form input, .job-form select { font: inherit; border-radius: .4rem; width: 100%; padding: .4rem .55rem;
+      border: 1px solid #9aabbb; background: #fff; color: inherit; }
     :focus-visible { outline: 2px solid #087c65; outline-offset: 3px; }
     .grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }
     .status, .muted { color: var(--muted); font-size: .875rem; }
@@ -60,6 +59,17 @@
     .machine-dot { width: .65rem; height: .65rem; border: 1px solid #8797a5; border-radius: 50%; }
     .machine-dot.online { background: #11835e; border-color: #11835e; box-shadow: 0 0 0 3px #dcefe8; }
     .machine-id { display: block; color: var(--muted); font-size: .78rem; }
+    .queue-panel { margin-top: 1rem; }
+    .queue-flow { color: var(--muted); margin: 0 0 .9rem; font-size: .9rem; }
+    .queue-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .75rem; margin: .85rem 0; }
+    .queue-metrics div { border: 1px solid var(--border); padding: .65rem .85rem; border-radius: .55rem; background: #f7fafb; }
+    .queue-metrics dd { font-size: 1.4rem; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .7rem; }
+    .actions .el-button + .el-button { margin-left: 0; }
+    .toolbar-select { width: min(100%, 14rem); }
+    .entity-form { display: grid; grid-template-columns: 1fr; gap: .9rem; }
+    .entity-form .muted { margin: 0; }
+    .profile-note { margin: .3rem 0 0; }
     @media (max-width: 45rem) { .grid { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -74,8 +84,13 @@
     <el-tabs v-model="activeTab" aria-label="Разделы панели">
     <el-tab-pane label="Вычисления" name="jobs">
     <section>
-      <h2>Параметры расчёта</h2>
-      <form @submit.prevent="startJob">
+      <h2>{{ editingJob ? "Редактирование задания" : "Новое задание" }}</h2>
+      <form class="job-form" @submit.prevent="startJob">
+        <label>Отправитель
+          <el-select v-model="params.user_id" aria-label="Отправитель" placeholder="Выбери профиль">
+            <el-option v-for="user in users" :key="user.id" :label="user.name" :value="user.id"></el-option>
+          </el-select>
+        </label>
         <label>Размер массива
           <input v-model.number="params.size" type="number" min="1" max="5000000" step="1" required>
         </label>
@@ -94,15 +109,70 @@
             <option value="distributed" :disabled="!hasRemote">Удалённые машины</option>
           </select>
         </label>
-        <button type="submit" :disabled="busy">Запустить</button>
+        <div class="actions">
+          <el-button type="primary" native-type="submit" :loading="busy" :disabled="!users.length">
+            {{ editingJob ? "Сохранить задание" : "Запустить" }}
+          </el-button>
+          <el-button v-if="editingJob" text @click="cancelJobEdit">Отмена</el-button>
+        </div>
       </form>
       <p class="muted" role="status">GPU · {{ deviceStatus }}</p>
       <p v-if="params.mode === 'fpga'" class="muted">RTL-модель выполняется на CPU через Icarus Verilog.</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </section>
+    <section class="queue-panel">
+      <div class="machines-heading">
+        <div>
+          <h2>Общая очередь</h2>
+          <p class="queue-flow">Пользователи отправляют задания, сервер выполняет их по порядку.</p>
+        </div>
+        <el-select v-model="jobFilter" class="toolbar-select" aria-label="Фильтр по пользователю">
+          <el-option label="Все пользователи" value=""></el-option>
+          <el-option v-for="user in users" :key="user.id" :label="user.name" :value="user.id"></el-option>
+        </el-select>
+      </div>
+      <dl class="queue-metrics">
+        <div><dt>Пользователей с задачами</dt><dd>{{ queueCounts.users }}</dd></div>
+        <div><dt>Выполняется</dt><dd>{{ queueCounts.running }}</dd></div>
+        <div><dt>В очереди</dt><dd>{{ queueCounts.queued }}</dd></div>
+      </dl>
+      <el-table :data="visibleJobs" row-key="job_id" stripe aria-label="Общая очередь заданий">
+        <el-table-column label="Задание" min-width="155">
+          <template #default="{ row }">
+            <strong :title="row.job_id">#{{ row.job_id.slice(0, 8) }}</strong>
+            <span class="machine-id">{{ modeLabels[row.parameters.mode] }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="owner_name" label="Отправитель" min-width="150" show-overflow-tooltip></el-table-column>
+        <el-table-column label="Состояние" min-width="140">
+          <template #default="{ row }">
+            <el-tag :type="statusTypes[row.status]" effect="light">{{ labels[row.status] }}</el-tag>
+            <span v-if="row.queue_position" class="machine-id">Позиция {{ row.queue_position }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Прогресс" min-width="135">
+          <template #default="{ row }">
+            <el-progress :percentage="Math.floor(100 * row.processed_blocks / row.total_blocks)" :show-text="false"></el-progress>
+            <span class="machine-id">{{ row.processed_blocks }} / {{ row.total_blocks }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="Действия" min-width="235">
+          <template #default="{ row }">
+            <div class="actions">
+              <el-button link type="primary" @click="showJob(row)">Открыть</el-button>
+              <el-button link type="primary" v-if="row.status === 'queued'" @click="editQueuedJob(row)">Изменить</el-button>
+              <el-button link type="danger" v-if="row.status !== 'running'"
+                @click="removeEntity('jobs', row.job_id, 'Удалить задание #' + row.job_id.slice(0, 8) + '?')">Удалить</el-button>
+            </div>
+          </template>
+        </el-table-column>
+        <template #empty><el-empty description="Нет заданий для выбранного пользователя" :image-size="64"></el-empty></template>
+      </el-table>
+    </section>
     <div class="grid">
       <section>
         <h2>Ход расчёта</h2>
+        <p v-if="job" class="muted profile-note">#{{ job.job_id.slice(0, 8) }} · {{ job.owner_name }}</p>
         <p class="status" role="status">
           {{ job ? labels[job.status] : "Готов к запуску" }}
           <span v-if="job?.queue_position"> · позиция {{ job.queue_position }}</span>
@@ -120,6 +190,7 @@
         <p v-if="job?.verified != null" class="muted">
           {{ job.verified ? "Сумма совпала с эталоном" : "Сумма отличается от эталона" }}
         </p>
+        <p v-if="job?.error" class="error" role="alert">{{ job.error }}</p>
         <div v-if="job?.result_preview">
           <div class="muted">Первые элементы результата</div>
           <output>{{ job.result_preview.join(", ") }}</output>
@@ -142,6 +213,38 @@
       </section>
     </div>
     </el-tab-pane>
+    <el-tab-pane label="Пользователи" name="users">
+      <section>
+        <div class="machines-heading">
+          <div>
+            <h2>Профили пользователей</h2>
+            <p class="muted">Выбери профиль, чтобы отправить задание от его имени.</p>
+          </div>
+          <el-button type="primary" @click="showUserForm()">Добавить пользователя</el-button>
+        </div>
+        <el-alert v-if="usersError" :title="usersError" type="error" :closable="false"></el-alert>
+        <el-table :data="users" row-key="id" stripe aria-label="Профили пользователей">
+          <el-table-column label="Пользователь" min-width="170">
+            <template #default="{ row }">
+              <strong>{{ row.name }}</strong>
+              <span class="machine-id" :title="row.id">{{ row.id === "local" ? "Системный профиль" : row.id.slice(0, 8) }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="active_jobs" label="Активные" width="100"></el-table-column>
+          <el-table-column prop="jobs" label="Всего заданий" width="130"></el-table-column>
+          <el-table-column label="Действия" min-width="265">
+            <template #default="{ row }">
+              <div class="actions">
+                <el-button link type="primary" @click="useProfile(row)">Выбрать</el-button>
+                <el-button link type="primary" @click="showUserForm(row)">Переименовать</el-button>
+                <el-button v-if="row.id !== 'local'" link type="danger"
+                  @click="removeEntity('users', row.id, 'Удалить профиль «' + row.name + '»?')">Удалить</el-button>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
+      </section>
+    </el-tab-pane>
     <el-tab-pane label="Машины" name="machines">
       <section class="machines-panel">
         <div class="machines-heading">
@@ -154,6 +257,7 @@
             <el-radio-button value="online">В сети</el-radio-button>
             <el-radio-button value="offline">Не в сети</el-radio-button>
           </el-radio-group>
+          <el-button type="primary" @click="showMachineForm()">Добавить машину</el-button>
         </div>
         <el-alert v-if="machinesError" :title="machinesError" type="error" :closable="false"></el-alert>
         <el-alert v-else-if="machineState && !machineState.agents_enabled"
@@ -163,7 +267,7 @@
           <el-table-column label="Машина" min-width="155">
             <template #default="{ row }">
               <strong>{{ row.nickname }}</strong>
-              <span class="machine-id" :title="row.id">{{ row.id === "local" ? "Сервер" : row.id.slice(0, 8) }} · {{ row.os }}</span>
+              <span class="machine-id" :title="row.id">{{ row.id === "local" ? "Сервер" : row.id.slice(0, 8) }}<template v-if="row.os"> · {{ row.os }}</template></span>
             </template>
           </el-table-column>
           <el-table-column label="Состояние" min-width="130">
@@ -173,11 +277,11 @@
             </template>
           </el-table-column>
           <el-table-column label="Адрес" min-width="120">
-            <template #default="{ row }">{{ row.ip ?? "Локальный" }}</template>
+            <template #default="{ row }">{{ row.ip ?? (row.id === "local" ? "Локальный" : "—") }}</template>
           </el-table-column>
           <el-table-column label="Исполнитель" min-width="155">
             <template #default="{ row }">
-              <el-tag effect="plain">{{ row.backend === "local" ? (row.gpu ? "CPU + GPU" : "CPU") : row.backend.toUpperCase() }}</el-tag>
+              <el-tag v-if="row.backend" effect="plain">{{ row.backend === "local" ? (row.gpu ? "CPU + GPU" : "CPU") : row.backend.toUpperCase() }}</el-tag>
               <span v-if="row.gpu" class="machine-id" :title="row.gpu">{{ row.gpu }}</span>
             </template>
           </el-table-column>
@@ -188,13 +292,38 @@
             <template #default="{ row }">{{ formatMetric(row.ram_percent, "%") }}</template>
           </el-table-column>
           <el-table-column label="На связи" min-width="110">
-            <template #default="{ row }">{{ row.last_seen_seconds < 3 ? "Только что" : row.last_seen_seconds + " с назад" }}</template>
+            <template #default="{ row }">{{ row.last_seen_seconds == null ? "Ожидает агента" : row.last_seen_seconds < 3 ? "Только что" : row.last_seen_seconds + " с назад" }}</template>
+          </el-table-column>
+          <el-table-column label="Действия" min-width="175">
+            <template #default="{ row }">
+              <div class="actions">
+                <el-button link type="primary" @click="showMachineForm(row)">Переименовать</el-button>
+                <el-button v-if="row.id !== 'local'" link type="danger"
+                  @click="removeEntity('machines', row.id, 'Удалить машину «' + row.nickname + '»?')">Удалить</el-button>
+              </div>
+            </template>
           </el-table-column>
           <template #empty><el-empty description="Нет машин с выбранным состоянием" :image-size="64"></el-empty></template>
         </el-table>
       </section>
     </el-tab-pane>
     </el-tabs>
+    <el-dialog v-model="entityOpen" :title="entityTitle" width="min(28rem, calc(100vw - 2rem))">
+      <form id="entity-form" class="entity-form" @submit.prevent="saveEntity">
+        <label>{{ entity.resource === "users" ? "Имя пользователя" : "Имя машины" }}
+          <el-input v-model="entity.name" :maxlength="48" :aria-label="entity.resource === 'users' ? 'Имя пользователя' : 'Имя машины'"></el-input>
+        </label>
+        <label v-if="entity.resource === 'machines' && !entity.key">UUID агента
+          <el-input v-model="entity.uuid" aria-label="UUID агента"></el-input>
+          <span class="muted">UUID выводится в терминале при запуске агента.</span>
+        </label>
+        <el-alert v-if="entityError" :title="entityError" type="error" :closable="false"></el-alert>
+      </form>
+      <template #footer>
+        <el-button @click="entityOpen = false">Отмена</el-button>
+        <el-button type="primary" native-type="submit" form="entity-form" :loading="entityBusy">Сохранить</el-button>
+      </template>
+    </el-dialog>
   </main>
   <script type="importmap">
     { "imports": { "vue": "/assets/vue.esm-browser.prod.js" } }
