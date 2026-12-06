@@ -49,6 +49,24 @@ interface UserProfile {
   active_jobs: number;
 }
 
+interface BrowserSession {
+  role: "admin" | "member" | "guest";
+  user_id: string | null;
+  name: string | null;
+  can_logout: boolean;
+}
+
+interface InviteLink {
+  url: string;
+  expires_in: number;
+}
+
+interface QueueCounts {
+  running: number;
+  queued: number;
+  users: number;
+}
+
 interface CpuSample {
   time: number;
   cpu: number;
@@ -110,12 +128,17 @@ const dashboard = createApp({
     const visibleJobs = computed(() => jobs.value.filter((row) =>
       !jobFilter.value || row.parameters.user_id === jobFilter.value
     ));
-    const queueCounts = computed(() => ({
-      running: jobs.value.filter((row) => row.status === "running").length,
-      queued: jobs.value.filter((row) => row.status === "queued").length,
-      users: new Set(jobs.value.filter((row) => row.status === "running" || row.status === "queued")
-        .map((row) => row.parameters.user_id)).size
-    }));
+    const queueCounts = ref<QueueCounts>({ running: 0, queued: 0, users: 0 });
+    const session = ref<BrowserSession | null>(null);
+    const isAdmin = computed(() => session.value?.role === "admin");
+    const inviteToken = new URLSearchParams(window.location.hash.slice(1)).get("invite");
+    const authValue = ref("");
+    const authError = ref("");
+    const authBusy = ref(false);
+    const inviteOpen = ref(false);
+    const invite = ref<InviteLink | null>(null);
+    const inviteBusy = ref(false);
+    const copyNotice = ref("");
     const devices = ref<Devices | null>(null);
     const deviceStatus = ref("Проверяем GPU…");
     const workers = computed(() => job.value ? Object.keys(job.value.counts) : ["CPU-1", "CPU-2"]);
@@ -165,7 +188,9 @@ const dashboard = createApp({
       try {
         users.value = await request<UserProfile[]>("/users");
         usersError.value = "";
-        if (!users.value.some((user) => user.id === params.user_id)) params.user_id = "local";
+        if (!users.value.some((user) => user.id === params.user_id)) {
+          params.user_id = session.value?.user_id ?? "local";
+        }
         if (jobFilter.value && !users.value.some((user) => user.id === jobFilter.value)) jobFilter.value = "";
       } catch {
         usersError.value = "Не удалось обновить список пользователей.";
@@ -176,7 +201,11 @@ const dashboard = createApp({
       if (readingJobs) return;
       readingJobs = true;
       try {
-        jobs.value = await request<JobSnapshot[]>("/jobs");
+        const [rows, counts] = await Promise.all([
+          request<JobSnapshot[]>("/jobs"), request<QueueCounts>("/queue")
+        ]);
+        jobs.value = rows;
+        queueCounts.value = counts;
         if (job.value) {
           const current = jobs.value.find((row) => row.job_id === job.value?.job_id);
           if (current) showJob(current);
@@ -186,6 +215,65 @@ const dashboard = createApp({
         // Сохраняем последнюю загруженную очередь до восстановления связи.
       } finally {
         readingJobs = false;
+      }
+    }
+
+    async function signIn() {
+      if (authBusy.value) return;
+      authError.value = "";
+      authBusy.value = true;
+      try {
+        if (inviteToken) {
+          await request<BrowserSession>("/invites/claim",
+            jsonOptions("POST", { token: inviteToken, name: authValue.value.trim() }));
+          window.location.replace(window.location.pathname + window.location.search);
+        } else {
+          await request<BrowserSession>("/session/admin", jsonOptions("POST", { token: authValue.value }));
+          window.location.reload();
+        }
+      } catch (failure) {
+        authError.value = failure instanceof Error ? failure.message : "Не удалось войти.";
+      } finally {
+        authBusy.value = false;
+      }
+    }
+
+    async function logout() {
+      try {
+        await request<void>("/session", { method: "DELETE" });
+        window.location.reload();
+      } catch {
+        authError.value = "Не удалось завершить сеанс.";
+      }
+    }
+
+    async function issueInvite() {
+      if (inviteBusy.value) return;
+      inviteBusy.value = true;
+      usersError.value = "";
+      try {
+        invite.value = await request<InviteLink>("/invites", { method: "POST" });
+        copyNotice.value = "";
+        inviteOpen.value = true;
+      } catch (failure) {
+        usersError.value = failure instanceof Error ? failure.message : "Не удалось создать приглашение.";
+      } finally {
+        inviteBusy.value = false;
+      }
+    }
+
+    async function copyInvite() {
+      if (!invite.value) return;
+      try {
+        await navigator.clipboard.writeText(invite.value.url);
+        copyNotice.value = "Ссылка скопирована.";
+      } catch {
+        const input = document.getElementById("invite-url");
+        if (input instanceof HTMLInputElement) {
+          input.focus();
+          input.select();
+        }
+        copyNotice.value = "Скопируй выделенную ссылку вручную.";
       }
     }
 
@@ -338,8 +426,18 @@ const dashboard = createApp({
     }
 
     const resizeObserver = new ResizeObserver(drawChart);
+    watch(chart, (current, previous) => {
+      if (previous) resizeObserver.unobserve(previous);
+      if (current) resizeObserver.observe(current);
+    });
     onMounted(async () => {
-      if (chart.value) resizeObserver.observe(chart.value);
+      try {
+        session.value = await request<BrowserSession>("/session");
+      } catch {
+        authError.value = "Не удалось получить состояние сеанса.";
+      }
+      if (!session.value || session.value.role === "guest" || inviteToken) return;
+      params.user_id = session.value.user_id ?? "local";
       void refreshMachines();
       void refreshUsers();
       void refreshJobs();
@@ -364,7 +462,9 @@ const dashboard = createApp({
       machineState, machinesError, visibleMachines, machines, onlineCount, hasRemote,
       jobs, users, jobFilter, visibleJobs, queueCounts, statusTypes, modeLabels, usersError,
       editingJob, editQueuedJob, cancelJobEdit, showJob, useProfile, removeEntity,
-      entityOpen, entity, entityTitle, entityError, entityBusy, showUserForm, showMachineForm, saveEntity
+      entityOpen, entity, entityTitle, entityError, entityBusy, showUserForm, showMachineForm, saveEntity,
+      session, isAdmin, inviteToken, authValue, authError, authBusy, signIn, logout,
+      inviteOpen, invite, inviteBusy, issueInvite, copyInvite, copyNotice
     };
   }
 });

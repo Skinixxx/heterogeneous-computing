@@ -1,0 +1,35 @@
+services:
+  app:
+    build:
+      context: .
+      target: app
+    environment:
+      HETERO_ADMIN_TOKEN: ${HETERO_ADMIN_TOKEN:-}
+      HETERO_AGENT_TOKEN: ${HETERO_AGENT_TOKEN:-}
+      HETERO_PUBLIC_URL: ${HETERO_PUBLIC_URL:-}
+      HETERO_PUBLISHED_BIND: ${HETERO_BIND:-127.0.0.1}
+    ports:
+      - "${HETERO_BIND:-127.0.0.1}:${HETERO_PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  agent:
+    profiles: ["agent"]
+    build:
+      context: .
+      dockerfile: Dockerfile.agent
+    environment:
+      HETERO_AGENT_TOKEN: ${HETERO_AGENT_TOKEN:-}
+    command: ["--server", "http://app:8000", "--nickname", "Docker CPU"]
+    volumes:
+      - agent-state:/agent-state
+    depends_on:
+      app:
+        condition: service_healthy
+
+volumes:
+  agent-state:

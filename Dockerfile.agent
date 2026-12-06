@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim-trixie
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN groupadd --system hetero \
+    && useradd --system --gid hetero hetero \
+    && install -d -o hetero -g hetero /agent-state
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir -r requirements.txt
+COPY agent.py compute.py gpu.py ./
+USER hetero
+ENTRYPOINT ["python", "agent.py", "--id-file", "/agent-state/machine-id"]

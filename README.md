@@ -18,6 +18,44 @@ venv/bin/python -m uvicorn app:app --host 127.0.0.1 --port 8000
 
 Открой [панель](http://127.0.0.1:8000/) или [Swagger UI](http://127.0.0.1:8000/docs). Для остановки сервера нажми Ctrl+C.
 
+## Docker Compose
+
+```bash
+cp .env.example .env
+docker compose up --build -d
+```
+
+Панель по умолчанию открывается на [127.0.0.1:8000](http://127.0.0.1:8000/). `Dockerfile` собирает интерфейс в Node, а готовые JS и CSS раздаёт FastAPI из Python-образа. В образ входит Icarus Verilog для симуляции FPGA. Для остановки используй `docker compose down`.
+
+Для приглашений по локальной сети укажи в `.env`:
+
+- `HETERO_BIND` — IP компьютера в локальной сети или `0.0.0.0`.
+- `HETERO_PUBLIC_URL` — адрес, который откроется у приглашённого, например `http://192.168.1.10:8000`.
+- `HETERO_ADMIN_TOKEN` — случайный ключ владельца. Его можно создать командой `openssl rand -hex 32`.
+
+Пересоздай контейнер через `docker compose up -d`. Открой панель, войди с ключом владельца и выбери **Пользователи → Создать приглашение**. Ссылка действует час и создаёт один профиль. Новый пользователь видит свои задания и суммарную нагрузку общей очереди. Сеанс действует 24 часа. Приглашения, сеансы, профили и очередь сбрасываются при перезапуске сервера. Для доступа через Интернет используй HTTPS и укажи в `HETERO_PUBLIC_URL` адрес с `https://`.
+
+Встроенный CPU-агент запускается отдельно. Задай случайный `HETERO_AGENT_TOKEN` в `.env` и выполни:
+
+```bash
+docker compose --profile agent up --build -d
+```
+
+Агент собирается из `Dockerfile.agent`, подключается к серверу внутри Compose и хранит UUID в томе `agent-state`. На другой машине можно собрать тот же образ и передать ей адрес доступного сервера:
+
+```bash
+docker build -f Dockerfile.agent -t hetero-agent .
+docker run --rm --env HETERO_AGENT_TOKEN -v hetero-agent-state:/agent-state hetero-agent \
+  --server http://192.168.1.10:8000 --nickname "Ноутбук"
+```
+
+Для Radeon на Linux добавь GPU-конфигурацию. GID берётся из настроек render-узла на хосте:
+
+```bash
+HETERO_RENDER_GID="$(stat -c '%g' /dev/dri/renderD128)" \
+  docker compose -f docker-compose.yaml -f docker-compose.gpu.yaml up --build -d
+```
+
 ## Проверка OpenCL на AMD в Arch Linux
 
 Выполни команды в терминале основной системы. Узел `/dev/dri/renderD*` подтверждает доступ к драйверу ядра. Для обнаружения GPU в OpenCL также нужен Rusticl из пакета `opencl-mesa`.

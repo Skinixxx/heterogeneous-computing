@@ -1,0 +1,11 @@
+services:
+  app:
+    build:
+      target: gpu
+    environment:
+      RUSTICL_ENABLE: ${RUSTICL_ENABLE:-radeonsi}
+      OCL_ICD_VENDORS: /etc/OpenCL/vendors/rusticl.icd
+    devices:
+      - "${HETERO_RENDER_DEVICE:-/dev/dri/renderD128}:/dev/dri/renderD128"
+    group_add:
+      - "${HETERO_RENDER_GID:-109}"

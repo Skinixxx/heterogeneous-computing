@@ -70,6 +70,10 @@
     .entity-form { display: grid; grid-template-columns: 1fr; gap: .9rem; }
     .entity-form .muted { margin: 0; }
     .profile-note { margin: .3rem 0 0; }
+    .session-bar { display: flex; align-items: center; justify-content: flex-end; gap: .75rem; margin-bottom: .65rem; }
+    .auth-panel { width: min(100%, 28rem); margin: 2rem auto; }
+    .auth-panel .el-button { justify-self: start; }
+    .invite-copy { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
     @media (max-width: 45rem) { .grid { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -81,13 +85,36 @@
     </div>
   </header>
   <main id="dashboard" v-cloak>
+    <section v-if="inviteToken || session?.role === 'guest'" class="auth-panel">
+      <h2>{{ inviteToken ? "Принять приглашение" : "Вход в панель" }}</h2>
+      <p class="muted">{{ inviteToken ? "Укажи имя, которое будет видно в очереди заданий." : "Войди с ключом владельца или открой ссылку-приглашение." }}</p>
+      <form class="entity-form" @submit.prevent="signIn">
+        <label v-if="inviteToken">Имя
+          <el-input v-model="authValue" aria-label="Имя" :maxlength="48" autocomplete="nickname"></el-input>
+        </label>
+        <label v-else>Ключ владельца
+          <el-input v-model="authValue" type="password" aria-label="Ключ владельца" autocomplete="current-password"></el-input>
+        </label>
+        <el-alert v-if="authError" :title="authError" type="error" :closable="false"></el-alert>
+        <el-button type="primary" native-type="submit" :loading="authBusy" :disabled="!authValue.trim()">
+          {{ inviteToken ? "Присоединиться" : "Войти" }}
+        </el-button>
+      </form>
+    </section>
+    <el-alert v-else-if="!session && authError" :title="authError" type="error" :closable="false"></el-alert>
+    <template v-else-if="session">
+    <div v-if="session.can_logout" class="session-bar">
+      <el-tag effect="plain">{{ session.name ?? "Владелец панели" }}</el-tag>
+      <el-button text @click="logout">Выйти</el-button>
+    </div>
+    <el-alert v-if="authError" :title="authError" type="error" :closable="false"></el-alert>
     <el-tabs v-model="activeTab" aria-label="Разделы панели">
     <el-tab-pane label="Вычисления" name="jobs">
     <section>
       <h2>{{ editingJob ? "Редактирование задания" : "Новое задание" }}</h2>
       <form class="job-form" @submit.prevent="startJob">
         <label>Отправитель
-          <el-select v-model="params.user_id" aria-label="Отправитель" placeholder="Выбери профиль">
+          <el-select v-model="params.user_id" aria-label="Отправитель" placeholder="Выбери профиль" :disabled="!isAdmin">
             <el-option v-for="user in users" :key="user.id" :label="user.name" :value="user.id"></el-option>
           </el-select>
         </label>
@@ -126,7 +153,7 @@
           <h2>Общая очередь</h2>
           <p class="queue-flow">Пользователи отправляют задания, сервер выполняет их по порядку.</p>
         </div>
-        <el-select v-model="jobFilter" class="toolbar-select" aria-label="Фильтр по пользователю">
+        <el-select v-if="isAdmin" v-model="jobFilter" class="toolbar-select" aria-label="Фильтр по пользователю">
           <el-option label="Все пользователи" value=""></el-option>
           <el-option v-for="user in users" :key="user.id" :label="user.name" :value="user.id"></el-option>
         </el-select>
@@ -213,14 +240,17 @@
       </section>
     </div>
     </el-tab-pane>
-    <el-tab-pane label="Пользователи" name="users">
+    <el-tab-pane v-if="isAdmin" label="Пользователи" name="users">
       <section>
         <div class="machines-heading">
           <div>
             <h2>Профили пользователей</h2>
             <p class="muted">Выбери профиль, чтобы отправить задание от его имени.</p>
           </div>
-          <el-button type="primary" @click="showUserForm()">Добавить пользователя</el-button>
+          <div class="actions">
+            <el-button @click="showUserForm()">Добавить пользователя</el-button>
+            <el-button type="primary" :loading="inviteBusy" @click="issueInvite">Создать приглашение</el-button>
+          </div>
         </div>
         <el-alert v-if="usersError" :title="usersError" type="error" :closable="false"></el-alert>
         <el-table :data="users" row-key="id" stripe aria-label="Профили пользователей">
@@ -257,7 +287,7 @@
             <el-radio-button value="online">В сети</el-radio-button>
             <el-radio-button value="offline">Не в сети</el-radio-button>
           </el-radio-group>
-          <el-button type="primary" @click="showMachineForm()">Добавить машину</el-button>
+          <el-button v-if="isAdmin" type="primary" @click="showMachineForm()">Добавить машину</el-button>
         </div>
         <el-alert v-if="machinesError" :title="machinesError" type="error" :closable="false"></el-alert>
         <el-alert v-else-if="machineState && !machineState.agents_enabled"
@@ -294,7 +324,7 @@
           <el-table-column label="На связи" min-width="110">
             <template #default="{ row }">{{ row.last_seen_seconds == null ? "Ожидает агента" : row.last_seen_seconds < 3 ? "Только что" : row.last_seen_seconds + " с назад" }}</template>
           </el-table-column>
-          <el-table-column label="Действия" min-width="175">
+          <el-table-column v-if="isAdmin" label="Действия" min-width="175">
             <template #default="{ row }">
               <div class="actions">
                 <el-button link type="primary" @click="showMachineForm(row)">Переименовать</el-button>
@@ -324,6 +354,19 @@
         <el-button type="primary" native-type="submit" form="entity-form" :loading="entityBusy">Сохранить</el-button>
       </template>
     </el-dialog>
+    <el-dialog v-model="inviteOpen" title="Ссылка-приглашение" width="min(32rem, calc(100vw - 2rem))">
+      <p class="muted">Ссылка действует {{ Math.floor((invite?.expires_in ?? 0) / 60) }} мин. После входа по ней будет создан один профиль.</p>
+      <label>Ссылка для нового пользователя
+        <el-input id="invite-url" :model-value="invite?.url ?? ''" readonly aria-label="Ссылка для нового пользователя"></el-input>
+      </label>
+      <template #footer>
+        <div class="invite-copy">
+          <el-button type="primary" @click="copyInvite">Копировать ссылку</el-button>
+          <span class="muted" role="status">{{ copyNotice }}</span>
+        </div>
+      </template>
+    </el-dialog>
+    </template>
   </main>
   <script type="importmap">
     { "imports": { "vue": "/assets/vue.esm-browser.prod.js" } }

@@ -15,8 +15,9 @@ import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field
 
+from access import Access, LOCAL_ADMIN, Name, Principal, UserProfile, require_admin, require_session, router as access_router
 from compute import verify_result
 from fpga import detect_fpga_simulator
 from gpu import detect_gpu
@@ -36,11 +37,7 @@ MAX_SAVED_JOBS = 20
 DEFAULT_USER = "local"
 logger = logging.getLogger(__name__)
 
-Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=48)]
-
-
-class UserProfile(BaseModel):
-    name: Name
+Browser = Annotated[Principal, Depends(require_session)]
 
 
 class MachineName(BaseModel):
@@ -206,6 +203,7 @@ async def lifespan(application):
     queue = asyncio.Queue(maxsize=MAX_SAVED_JOBS)
     application.state.jobs = {}
     application.state.users = {DEFAULT_USER: UserProfile(name="Локальный пользователь")}
+    application.state.access = Access()
     application.state.job_queue = queue
     application.state.gpu, application.state.gpu_reason = detect_gpu()
     application.state.fpga = detect_fpga_simulator()
@@ -223,6 +221,7 @@ async def lifespan(application):
 
 
 app = FastAPI(title="Платформа вычислений", lifespan=lifespan)
+app.include_router(access_router)
 app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
 
 
@@ -231,7 +230,12 @@ async def index():
     return FileResponse(WEB / "index.html")
 
 
-@app.get("/devices")
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.get("/devices", dependencies=[Depends(require_session)])
 async def get_devices():
     gpu = app.state.gpu
     fpga = app.state.fpga
@@ -242,7 +246,7 @@ async def get_devices():
     }
 
 
-@app.get("/machines")
+@app.get("/machines", dependencies=[Depends(require_session)])
 async def get_machines():
     now = monotonic()
     gpu = app.state.gpu
@@ -271,7 +275,7 @@ async def get_machines():
     return {"machines": [local, *machines], "agents_enabled": bool(app.state.agent_token)}
 
 
-@app.post("/machines", status_code=201)
+@app.post("/machines", status_code=201, dependencies=[Depends(require_admin)])
 async def add_machine(machine: MachineCreate):
     machines = app.state.machines
     if machine.id in machines:
@@ -283,7 +287,7 @@ async def add_machine(machine: MachineCreate):
     return {"id": machine.id, "nickname": machine.nickname}
 
 
-@app.get("/machines/{machine_id}")
+@app.get("/machines/{machine_id}", dependencies=[Depends(require_session)])
 async def get_machine(machine_id: UUID | Literal["local"]):
     machines = (await get_machines())["machines"]
     machine = next((row for row in machines if row["id"] == machine_id), None)
@@ -292,7 +296,7 @@ async def get_machine(machine_id: UUID | Literal["local"]):
     return machine
 
 
-@app.patch("/machines/{machine_id}")
+@app.patch("/machines/{machine_id}", dependencies=[Depends(require_admin)])
 async def rename_machine(machine_id: UUID | Literal["local"], name: MachineName):
     if machine_id == "local":
         app.state.local_nickname = name.nickname
@@ -304,7 +308,7 @@ async def rename_machine(machine_id: UUID | Literal["local"], name: MachineName)
     return {"id": machine_id, "nickname": name.nickname}
 
 
-@app.delete("/machines/{machine_id}", status_code=204)
+@app.delete("/machines/{machine_id}", status_code=204, dependencies=[Depends(require_admin)])
 async def delete_machine(machine_id: UUID):
     if machine_id not in app.state.machines:
         raise HTTPException(404, "Машина не найдена.")
@@ -325,11 +329,13 @@ def user_info(user_id):
 
 
 @app.get("/users")
-async def get_users():
+async def get_users(actor: Browser = LOCAL_ADMIN):
+    if actor.user_id is not None:
+        return [user_info(actor.user_id)]
     return [user_info(user_id) for user_id in app.state.users]
 
 
-@app.post("/users", status_code=201)
+@app.post("/users", status_code=201, dependencies=[Depends(require_admin)])
 async def add_user(profile: UserProfile):
     user_id = uuid4().hex
     app.state.users[user_id] = profile
@@ -337,18 +343,20 @@ async def add_user(profile: UserProfile):
 
 
 @app.get("/users/{user_id}")
-async def get_user(user_id: str):
+async def get_user(user_id: str, actor: Browser = LOCAL_ADMIN):
+    if actor.user_id is not None and actor.user_id != user_id:
+        raise HTTPException(404, "Пользователь не найден.")
     return user_info(user_id)
 
 
-@app.patch("/users/{user_id}")
+@app.patch("/users/{user_id}", dependencies=[Depends(require_admin)])
 async def rename_user(user_id: str, profile: UserProfile):
     user_info(user_id)
     app.state.users[user_id] = profile
     return user_info(user_id)
 
 
-@app.delete("/users/{user_id}", status_code=204)
+@app.delete("/users/{user_id}", status_code=204, dependencies=[Depends(require_admin)])
 async def delete_user(user_id: str):
     profile = user_info(user_id)
     if user_id == DEFAULT_USER:
@@ -439,8 +447,20 @@ def job_snapshot(job, position=None):
     }
 
 
+@app.get("/queue", dependencies=[Depends(require_session)])
+async def queue_status():
+    active = [job for job in app.state.jobs.values() if job.status in ("running", "queued")]
+    return {
+        "running": sum(job.status == "running" for job in active),
+        "queued": sum(job.status == "queued" for job in active),
+        "users": len({job.request.user_id for job in active}),
+    }
+
+
 @app.get("/jobs")
-async def list_jobs(user_id: str | None = None):
+async def list_jobs(user_id: str | None = None, actor: Browser = LOCAL_ADMIN):
+    if actor.user_id is not None:
+        user_id = actor.user_id
     pending = []
     finished = []
     position = 0
@@ -458,7 +478,9 @@ async def list_jobs(user_id: str | None = None):
 
 
 @app.post("/jobs", status_code=202)
-async def create_job(request: JobRequest, response: Response):
+async def create_job(request: JobRequest, response: Response, actor: Browser = LOCAL_ADMIN):
+    if actor.user_id is not None:
+        request = request.model_copy(update={"user_id": actor.user_id})
     total, workers = prepare_job(request)
     jobs = app.state.jobs
     waiting = sum(job.status == "queued" for job in jobs.values())
@@ -477,15 +499,19 @@ async def create_job(request: JobRequest, response: Response):
     return job_snapshot(job, waiting + 1)
 
 
-@app.get("/jobs/{job_id}")
-async def get_job(job_id: str):
-    jobs = app.state.jobs
-    job = jobs.get(job_id)
-    if job is None:
+def visible_job(job_id, actor):
+    job = app.state.jobs.get(job_id)
+    if job is None or (actor.user_id is not None and actor.user_id != job.request.user_id):
         raise HTTPException(404, "Задание не найдено.")
+    return job
+
+
+@app.get("/jobs/{job_id}")
+async def get_job(job_id: str, actor: Browser = LOCAL_ADMIN):
+    job = visible_job(job_id, actor)
     if job.status == "queued":
         position = 1
-        for previous in jobs.values():
+        for previous in app.state.jobs.values():
             if previous is job:
                 break
             if previous.status == "queued":
@@ -495,25 +521,23 @@ async def get_job(job_id: str):
 
 
 @app.patch("/jobs/{job_id}")
-async def edit_job(job_id: str, request: JobRequest):
-    job = app.state.jobs.get(job_id)
-    if job is None:
-        raise HTTPException(404, "Задание не найдено.")
+async def edit_job(job_id: str, request: JobRequest, actor: Browser = LOCAL_ADMIN):
+    job = visible_job(job_id, actor)
     if job.status != "queued":
         raise HTTPException(409, "Изменить можно только задание в очереди.")
+    if actor.user_id is not None:
+        request = request.model_copy(update={"user_id": actor.user_id})
     total, workers = prepare_job(request)
     job.request = request
     job.workers = workers
     job.total_blocks = total
     job.counts = dict.fromkeys(workers, 0)
-    return await get_job(job_id)
+    return await get_job(job_id, actor)
 
 
 @app.delete("/jobs/{job_id}", status_code=204)
-async def delete_job(job_id: str):
-    job = app.state.jobs.get(job_id)
-    if job is None:
-        raise HTTPException(404, "Задание не найдено.")
+async def delete_job(job_id: str, actor: Browser = LOCAL_ADMIN):
+    job = visible_job(job_id, actor)
     if job.status == "running":
         raise HTTPException(409, "Дождись завершения расчёта.")
     job.status = "cancelled"
