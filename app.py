@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from access import Access, LOCAL_ADMIN, Name, Principal, UserProfile, require_admin, require_session, router as access_router
-from compute import verify_result
+from compute import matrix_inputs, multiply_cpu, verify_result
 from fpga import detect_fpga_simulator
 from gpu import detect_gpu
 from machines import REMOTE_BLOCK_LIMIT, BlockResult, DistributedRun, Heartbeat, Machine
@@ -54,6 +54,7 @@ class JobRequest(BaseModel):
     repeats: int = Field(default=1, strict=True, gt=0, le=200)
     mode: Literal["auto", "cpu", "gpu", "fpga", "distributed"] = "auto"
     user_id: str = DEFAULT_USER
+    operation: Literal["add", "matmul"] = "add"
 
 
 @dataclass
@@ -74,6 +75,9 @@ class Job:
     result_preview: list[int] | None = None
     verified: bool | None = None
     error: str | None = None
+    preparation_ms: float = 0
+    compute_ms: float = 0
+    verification_ms: float = 0
 
     def block_done(self, name, label=None):
         with self.counts_lock:
@@ -102,6 +106,9 @@ class Job:
             "verified": self.verified,
             "error": self.error,
             "parameters": self.request,
+            "preparation_ms": self.preparation_ms,
+            "compute_ms": self.compute_ms,
+            "verification_ms": self.verification_ms,
         }
 
 
@@ -122,11 +129,24 @@ def read_rss_mib():
 
 
 def calculate(request, job, workers):
-    a = np.arange(request.size, dtype=np.int32)
-    b = a * 10
+    started = perf_counter()
+    if request.operation == "matmul":
+        a, b = matrix_inputs(request.size)
+    else:
+        a = np.arange(request.size, dtype=np.int32)
+        b = a * 10
+    job.preparation_ms = round((perf_counter() - started) * 1000, 3)
+    started = perf_counter()
     for _ in range(request.repeats):
-        result, _ = add_in_parallel(a, b, request.chunk_size, workers=workers, on_block_done=job.block_done)
-    return result[:10].tolist(), verify_result(a, b, result)
+        result, _ = add_in_parallel(
+            a, b, request.chunk_size, workers=workers,
+            on_block_done=job.block_done, operation=request.operation,
+        )
+    job.compute_ms = round((perf_counter() - started) * 1000, 3)
+    started = perf_counter()
+    verified = np.array_equal(a @ b, result) if request.operation == "matmul" else verify_result(a, b, result)
+    job.verification_ms = round((perf_counter() - started) * 1000, 3)
+    return result.ravel()[:10].tolist(), verified
 
 
 async def run_job(request, job, workers):
@@ -416,6 +436,11 @@ async def complete_block(machine_id: UUID, result: BlockResult):
 def prepare_job(request):
     if request.user_id not in app.state.users:
         raise HTTPException(404, "Пользователь не найден.")
+    if request.operation == "matmul":
+        if request.mode not in ("cpu", "gpu", "auto"):
+            raise HTTPException(422, "Умножение матриц доступно в режимах CPU, GPU и Авто.")
+        if request.size > 1024 or request.repeats > 10:
+            raise HTTPException(422, "Для матриц допустим размер до 1024 × 1024 и до 10 прогонов.")
     total = ((request.size + request.chunk_size - 1) // request.chunk_size) * request.repeats
     if total > MAX_BLOCKS:
         raise HTTPException(422, "Слишком много блоков. Увеличь размер блока или уменьши число повторов.")
@@ -431,8 +456,10 @@ def prepare_job(request):
     if request.mode == "gpu" and gpu is None:
         raise HTTPException(503, app.state.gpu_reason)
     workers = CPU_WORKERS.copy() if request.mode in ("auto", "cpu") else {}
+    if workers and request.operation == "matmul":
+        workers = {name: multiply_cpu for name in workers}
     if request.mode in ("auto", "gpu") and gpu is not None:
-        workers["GPU"] = gpu.add
+        workers["GPU"] = gpu.multiply if request.operation == "matmul" else gpu.add
     if request.mode == "fpga":
         if app.state.fpga is None:
             raise HTTPException(503, "Для симуляции FPGA установи Icarus Verilog.")
@@ -497,6 +524,22 @@ async def create_job(request: JobRequest, response: Response, actor: Browser = L
     app.state.job_queue.put_nowait(job)
     response.headers["Location"] = f"/jobs/{job.job_id}"
     return job_snapshot(job, waiting + 1)
+
+
+@app.post("/comparisons", status_code=202)
+async def compare_modes(request: JobRequest, actor: Browser = LOCAL_ADMIN):
+    """Ставит три одинаковые задачи для сравнения CPU, GPU и общей очереди."""
+    if app.state.gpu is None:
+        raise HTTPException(503, app.state.gpu_reason)
+    user_id = actor.user_id or request.user_id
+    requests = [request.model_copy(update={"mode": mode, "user_id": user_id})
+                for mode in ("cpu", "gpu", "auto")]
+    for candidate in requests:
+        prepare_job(candidate)
+    active = sum(job.status in ("running", "queued") for job in app.state.jobs.values())
+    if active + len(requests) > MAX_ACTIVE_JOBS or app.state.job_queue.qsize() + len(requests) > MAX_SAVED_JOBS:
+        raise HTTPException(429, "Для сравнения нужны три свободных места в очереди.")
+    return [await create_job(candidate, Response(), actor) for candidate in requests]
 
 
 def visible_job(job_id, actor):

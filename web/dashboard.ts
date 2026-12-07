@@ -19,6 +19,7 @@ interface JobParameters {
   repeats: number;
   mode: Mode;
   user_id: string;
+  operation: "add" | "matmul";
 }
 
 // Поля ответа FastAPI, которые панель показывает во время и после расчёта.
@@ -40,6 +41,9 @@ interface JobSnapshot {
   error: string | null;
   owner_name: string;
   parameters: JobParameters;
+  preparation_ms: number;
+  compute_ms: number;
+  verification_ms: number;
 }
 
 interface UserProfile {
@@ -117,7 +121,7 @@ const dashboard = createApp({
   setup() {
     // Vue обновляет форму, счётчики и метрики при изменении этих значений.
     const defaults: JobParameters = {
-      size: 3_000_000, chunk_size: 5_000, repeats: 200, mode: "auto", user_id: "local"
+      size: 3_000_000, chunk_size: 5_000, repeats: 200, mode: "auto", user_id: "local", operation: "add"
     };
     const params = reactive({ ...defaults });
     const job = ref<JobSnapshot | null>(null);
@@ -125,6 +129,16 @@ const dashboard = createApp({
     const users = ref<UserProfile[]>([]);
     const jobFilter = ref("");
     const editingJob = ref<string | null>(null);
+    const comparisonIds = ref<string[]>([]);
+    const comparisonRows = computed(() => comparisonIds.value
+      .map((id) => jobs.value.find((row) => row.job_id === id)).filter((row): row is JobSnapshot => !!row));
+    const baseline = computed(() => comparisonRows.value.find((row) => row.parameters.mode === "cpu"));
+
+    function speedup(row: JobSnapshot) {
+      if (row.status !== "done" || !row.verified || baseline.value?.status !== "done"
+          || !baseline.value.verified || !row.compute_ms) return "—";
+      return format.format(baseline.value.compute_ms / row.compute_ms) + "×";
+    }
     const visibleJobs = computed(() => jobs.value.filter((row) =>
       !jobFilter.value || row.parameters.user_id === jobFilter.value
     ));
@@ -173,6 +187,15 @@ const dashboard = createApp({
       if (editingJob.value) return;
       if (mode === "fpga") Object.assign(params, { size: 1024, chunk_size: 256, repeats: 1 });
       if (mode === "distributed") Object.assign(params, { size: 100_000, chunk_size: 5_000, repeats: 1 });
+    });
+    watch(() => params.operation, (operation) => {
+      if (editingJob.value) return;
+      if (operation === "matmul") {
+        Object.assign(params, { size: 256, chunk_size: 32, repeats: 1 });
+        if (params.mode === "fpga" || params.mode === "distributed") params.mode = "auto";
+      } else {
+        Object.assign(params, { size: defaults.size, chunk_size: defaults.chunk_size, repeats: defaults.repeats });
+      }
     });
 
     async function refreshMachines() {
@@ -425,6 +448,22 @@ const dashboard = createApp({
       }
     }
 
+    async function compareModes() {
+      if (busy.value) return;
+      error.value = "";
+      busy.value = true;
+      try {
+        const rows = await request<JobSnapshot[]>("/comparisons", jsonOptions("POST", params));
+        comparisonIds.value = rows.map((row) => row.job_id);
+        showJob(rows[0]);
+        await Promise.all([refreshJobs(), refreshUsers()]);
+      } catch (failure) {
+        error.value = failure instanceof Error ? failure.message : "Не удалось запустить сравнение.";
+      } finally {
+        busy.value = false;
+      }
+    }
+
     const resizeObserver = new ResizeObserver(drawChart);
     watch(chart, (current, previous) => {
       if (previous) resizeObserver.unobserve(previous);
@@ -464,7 +503,8 @@ const dashboard = createApp({
       editingJob, editQueuedJob, cancelJobEdit, showJob, useProfile, removeEntity,
       entityOpen, entity, entityTitle, entityError, entityBusy, showUserForm, showMachineForm, saveEntity,
       session, isAdmin, inviteToken, authValue, authError, authBusy, signIn, logout,
-      inviteOpen, invite, inviteBusy, issueInvite, copyInvite, copyNotice
+      inviteOpen, invite, inviteBusy, issueInvite, copyInvite, copyNotice,
+      compareModes, comparisonRows, speedup
     };
   }
 });

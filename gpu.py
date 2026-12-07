@@ -12,6 +12,15 @@ __kernel void add_arrays(__global const uint *a, __global const uint *b,
     size_t i = get_global_id(0);
     result[i] = a[i] + b[i];
 }
+__kernel void multiply_rows(__global const uint *a, __global const uint *b,
+                            __global uint *result, uint inner, uint columns) {
+    size_t row = get_global_id(0);
+    size_t column = get_global_id(1);
+    uint sum = 0;
+    for (uint k = 0; k < inner; ++k)
+        sum += a[row * inner + k] * b[k * columns + column];
+    result[row * columns + column] = sum;
+}
 """
 
 
@@ -23,6 +32,7 @@ class OpenCLGpu:
         self.queue = cl.CommandQueue(self.context)
         program = cl.Program(self.context, KERNEL).build(options=["-cl-std=CL1.2"])
         self.kernel = cl.Kernel(program, "add_arrays")
+        self.matrix_kernel = cl.Kernel(program, "multiply_rows")
         self.capacity = 0
 
     def add(self, a, b):
@@ -51,6 +61,27 @@ class OpenCLGpu:
         cl.enqueue_copy(self.queue, result, result_buffer)
         return result
 
+    def multiply(self, a, b):
+        """Считает строки C = A × B. Передача B включена в стоимость каждого блока."""
+        if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]:
+            raise ValueError("Несовместимые размеры матриц.")
+        if a.dtype != np.int32 or b.dtype != np.int32:
+            raise ValueError("Для GPU нужны матрицы int32.")
+        result = np.empty((len(a), b.shape[1]), dtype=np.int32)
+        if not result.size:
+            return result
+        cl = self.cl
+        # Отдельные буферы на вызов исключают зависимость от размера предыдущей задачи.
+        a_buffer = cl.Buffer(self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                             hostbuf=np.ascontiguousarray(a))
+        b_buffer = cl.Buffer(self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                             hostbuf=np.ascontiguousarray(b))
+        output = cl.Buffer(self.context, cl.mem_flags.WRITE_ONLY, size=result.nbytes)
+        self.matrix_kernel(self.queue, result.shape, None, a_buffer, b_buffer, output,
+                           np.uint32(a.shape[1]), np.uint32(b.shape[1]))
+        cl.enqueue_copy(self.queue, result, output)
+        return result
+
 
 def detect_gpu():
     """Возвращает первый GPU, который смог выполнить контрольное сложение."""
@@ -75,7 +106,9 @@ def detect_gpu():
             try:
                 gpu = OpenCLGpu(cl, device)
                 probe = np.array([3, -7, 10], dtype=np.int32)
-                if np.array_equal(gpu.add(probe, probe), probe + probe):
+                matrix = np.array([[1, 2], [-3, 4]], dtype=np.int32)
+                if (np.array_equal(gpu.add(probe, probe), probe + probe)
+                        and np.array_equal(gpu.multiply(matrix, matrix), matrix @ matrix)):
                     return gpu, None
                 logger.warning("GPU %s вернул неверный результат контрольного сложения.", gpu.name)
             except cl.Error:

@@ -30,10 +30,16 @@ def add_in_chunks(a, b, chunk_size):
     return result
 
 
-def add_in_parallel(a, b, chunk_size, *, workers=None, on_block_done=None):
-    """Складывает массивы через общую очередь и возвращает счётчики блоков."""
-    if a.shape != b.shape:
+def add_in_parallel(a, b, chunk_size, *, workers=None, on_block_done=None, operation="add"):
+    """Обрабатывает независимые блоки сложения или строки матричного произведения."""
+    if operation not in ("add", "matmul"):
+        raise ValueError("Неизвестная операция")
+    if operation == "matmul" and (a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[0]):
+        raise ValueError("Несовместимые размеры матриц")
+    if operation == "add" and a.shape != b.shape:
         raise ValueError("Массивы должны иметь одинаковую форму")
+    if operation == "matmul" and workers is None:
+        raise ValueError("Для умножения укажи исполнителей")
     if workers is None:
         workers = CPU_WORKERS
     if not workers:
@@ -43,7 +49,8 @@ def add_in_parallel(a, b, chunk_size, *, workers=None, on_block_done=None):
     chunk_queue = Queue()
     for chunk in chunks:
         chunk_queue.put(chunk)
-    result = np.empty(a.shape, dtype=np.result_type(a, b))
+    shape = (a.shape[0], b.shape[1]) if operation == "matmul" else a.shape
+    result = np.empty(shape, dtype=np.result_type(a, b))
 
     def worker(name, add_block):
         processed = 0
@@ -53,7 +60,9 @@ def add_in_parallel(a, b, chunk_size, *, workers=None, on_block_done=None):
             except Empty:
                 break
 
-            result[start:end] = add_block(a[start:end], b[start:end])
+            # В матричном режиме блок содержит строки A, а матрица B нужна целиком.
+            right = b if operation == "matmul" else b[start:end]
+            result[start:end] = add_block(a[start:end], right)
             processed += 1
             if on_block_done is not None:
                 on_block_done(name)

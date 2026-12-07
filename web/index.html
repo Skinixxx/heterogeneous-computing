@@ -66,6 +66,8 @@
     .queue-metrics dd { font-size: 1.4rem; }
     .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .7rem; }
     .actions .el-button + .el-button { margin-left: 0; }
+    .job-form > .actions { grid-column: 1 / -1; }
+    .job-form > label { min-width: 0; }
     .toolbar-select { width: min(100%, 14rem); }
     .entity-form { display: grid; grid-template-columns: 1fr; gap: .9rem; }
     .entity-form .muted { margin: 0; }
@@ -113,27 +115,33 @@
     <section>
       <h2>{{ editingJob ? "Редактирование задания" : "Новое задание" }}</h2>
       <form class="job-form" @submit.prevent="startJob">
+        <label>Операция
+          <select v-model="params.operation" aria-label="Операция">
+            <option value="add">Сложение массивов</option>
+            <option value="matmul">Умножение матриц</option>
+          </select>
+        </label>
         <label>Отправитель
           <el-select v-model="params.user_id" aria-label="Отправитель" placeholder="Выбери профиль" :disabled="!isAdmin">
             <el-option v-for="user in users" :key="user.id" :label="user.name" :value="user.id"></el-option>
           </el-select>
         </label>
-        <label>Размер массива
-          <input v-model.number="params.size" type="number" min="1" max="5000000" step="1" required>
+        <label>{{ params.operation === 'matmul' ? "Порядок матрицы N × N" : "Размер массива" }}
+          <input v-model.number="params.size" type="number" min="1" :max="params.operation === 'matmul' ? 1024 : 5000000" step="1" required>
         </label>
-        <label>Размер блока
+        <label>{{ params.operation === 'matmul' ? "Строк в блоке" : "Размер блока" }}
           <input v-model.number="params.chunk_size" type="number" min="1" max="5000000" step="1" required>
         </label>
         <label>Число прогонов
-          <input v-model.number="params.repeats" type="number" min="1" max="200" step="1" required>
+          <input v-model.number="params.repeats" type="number" min="1" :max="params.operation === 'matmul' ? 10 : 200" step="1" required>
         </label>
         <label>Режим
           <select v-model="params.mode">
             <option value="auto">Авто</option>
             <option value="cpu">Только CPU</option>
             <option value="gpu" :disabled="!devices?.gpu">Только GPU</option>
-            <option value="fpga" :disabled="!devices?.fpga_simulator">FPGA · симуляция</option>
-            <option value="distributed" :disabled="!hasRemote">Удалённые машины</option>
+            <option value="fpga" :disabled="!devices?.fpga_simulator || params.operation === 'matmul'">FPGA · симуляция</option>
+            <option value="distributed" :disabled="!hasRemote || params.operation === 'matmul'">Удалённые машины</option>
           </select>
         </label>
         <div class="actions">
@@ -141,11 +149,33 @@
             {{ editingJob ? "Сохранить задание" : "Запустить" }}
           </el-button>
           <el-button v-if="editingJob" text @click="cancelJobEdit">Отмена</el-button>
+          <el-button v-else :disabled="busy || !devices?.gpu" @click="compareModes">Сравнить CPU / GPU / Авто</el-button>
         </div>
       </form>
       <p class="muted" role="status">GPU · {{ deviceStatus }}</p>
       <p v-if="params.mode === 'fpga'" class="muted">RTL-модель выполняется на CPU через Icarus Verilog.</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
+    </section>
+    <section v-if="comparisonRows.length" class="queue-panel">
+      <h2>Сравнение исполнителей</h2>
+      <p class="muted">Одинаковые данные и разбиение. Время вычисления включает копирование на GPU и возврат результата. Проверка эталона измеряется отдельно.</p>
+      <el-table :data="comparisonRows" row-key="job_id" aria-label="Сравнение исполнителей">
+        <el-table-column label="Режим" min-width="130">
+          <template #default="{ row }">{{ modeLabels[row.parameters.mode] }}</template>
+        </el-table-column>
+        <el-table-column label="Состояние" min-width="140">
+          <template #default="{ row }"><el-tag :type="statusTypes[row.status]">{{ labels[row.status] }}</el-tag></template>
+        </el-table-column>
+        <el-table-column label="Вычисление" min-width="130">
+          <template #default="{ row }">{{ row.status === 'done' ? formatMetric(row.compute_ms, "мс") : "—" }}</template>
+        </el-table-column>
+        <el-table-column label="Проверка" min-width="120">
+          <template #default="{ row }">{{ row.status === 'done' ? formatMetric(row.verification_ms, "мс") : "—" }}</template>
+        </el-table-column>
+        <el-table-column label="Ускорение к CPU" min-width="150">
+          <template #default="{ row }">{{ speedup(row) }}</template>
+        </el-table-column>
+      </el-table>
     </section>
     <section class="queue-panel">
       <div class="machines-heading">
@@ -168,6 +198,7 @@
           <template #default="{ row }">
             <strong :title="row.job_id">#{{ row.job_id.slice(0, 8) }}</strong>
             <span class="machine-id">{{ modeLabels[row.parameters.mode] }}</span>
+            <span class="machine-id">{{ row.parameters.operation === 'matmul' ? "Матрицы" : "Массивы" }} · {{ row.parameters.size }}</span>
           </template>
         </el-table-column>
         <el-table-column prop="owner_name" label="Отправитель" min-width="150" show-overflow-tooltip></el-table-column>
@@ -230,6 +261,8 @@
           <div><dt>Память RSS</dt><dd>{{ formatMetric(job?.rss_mib, "МиБ") }}</dd></div>
           <div><dt>Время расчёта</dt><dd>{{ formatMetric(job?.elapsed_ms, "мс") }}</dd></div>
           <div><dt>Время CPU</dt><dd>{{ formatMetric(job?.cpu_time_ms, "мс") }}</dd></div>
+          <div><dt>Вычисление</dt><dd>{{ formatMetric(job?.compute_ms, "мс") }}</dd></div>
+          <div><dt>Проверка эталона</dt><dd>{{ formatMetric(job?.verification_ms, "мс") }}</dd></div>
           <div><dt>Максимум RSS по замерам</dt><dd>{{ formatMetric(job?.peak_rss_mib, "МиБ") }}</dd></div>
         </dl>
         <figure>
