@@ -11,6 +11,8 @@ venv
 **/*.py[cod]
 .pytest_cache
 .coverage
+data/
+docs/
 **/node_modules
 web/assets/dashboard.js
 web/assets/dashboard.css

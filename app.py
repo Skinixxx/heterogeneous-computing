@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import platform
@@ -13,7 +15,7 @@ from uuid import UUID, uuid4
 
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -23,6 +25,7 @@ from fpga import detect_fpga_simulator
 from gpu import detect_gpu
 from machines import REMOTE_BLOCK_LIMIT, BlockResult, DistributedRun, Heartbeat, Machine
 from scheduler import CPU_WORKERS, add_in_parallel
+from storage import Store
 
 try:
     import psutil
@@ -215,15 +218,31 @@ async def process_jobs(queue):
             else:
                 await run_job(job.request, job, job.workers)
         finally:
+            if job is not None and job.status != "cancelled":
+                app.state.store.save_job(job)
             queue.task_done()
 
 
 @asynccontextmanager
 async def lifespan(application):
     queue = asyncio.Queue(maxsize=MAX_SAVED_JOBS)
-    application.state.jobs = {}
-    application.state.users = {DEFAULT_USER: UserProfile(name="Локальный пользователь")}
-    application.state.access = Access()
+    store = Store(os.environ.get("HETERO_DB_PATH", str(Path(__file__).with_name("data") / "platform.sqlite3")))
+    application.state.store = store
+    store.execute("INSERT OR IGNORE INTO users(id, name) VALUES (?, ?)", (DEFAULT_USER, "Локальный пользователь"))
+    application.state.users = {row["id"]: UserProfile(name=row["name"]) for row in store.rows("SELECT id, name FROM users")}
+    application.state.access = Access(store)
+    # Адреса сборки меняются вместе с содержимым, чтобы HTML не запускал старый JS из кэша.
+    application.state.asset_versions = {
+        name: hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        for name in ("dashboard.js", "dashboard.css", "vue.esm-browser.prod.js")
+        if (path := WEB / "assets" / name).is_file()
+    }
+    # Прерванные задания не запускаем повторно: агент или GPU могли уже выполнить часть работы.
+    for row in store.rows("SELECT id, snapshot FROM jobs WHERE json_extract(snapshot, '$.status') IN ('queued', 'running')"):
+        snapshot = json.loads(row["snapshot"])
+        snapshot.update(status="failed", error="Выполнение прервано перезапуском сервера.", queue_position=None)
+        store.execute("UPDATE jobs SET snapshot=? WHERE id=?", (json.dumps(snapshot), row["id"]))
+    application.state.jobs = {row["job_id"]: restore_job(row) for row in reversed(store.history(limit=MAX_SAVED_JOBS))}
     application.state.job_queue = queue
     application.state.gpu, application.state.gpu_reason = detect_gpu()
     application.state.fpga = detect_fpga_simulator()
@@ -238,6 +257,7 @@ async def lifespan(application):
     finally:
         await queue.put(None)
         await runner
+        store.close()
 
 
 app = FastAPI(title="Платформа вычислений", lifespan=lifespan)
@@ -247,7 +267,10 @@ app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
 
 @app.get("/", include_in_schema=False)
 async def index():
-    return FileResponse(WEB / "index.html")
+    html = (WEB / "index.html").read_text(encoding="utf-8")
+    for name, version in app.state.asset_versions.items():
+        html = html.replace(f'"/assets/{name}"', f'"/assets/{name}?v={version}"')
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/health")
@@ -340,17 +363,19 @@ def user_info(user_id):
     profile = app.state.users.get(user_id)
     if profile is None:
         raise HTTPException(404, "Пользователь не найден.")
+    account = app.state.store.rows("SELECT login, role FROM users WHERE id=?", (user_id,))[0]
     jobs = [job for job in app.state.jobs.values() if job.request.user_id == user_id]
     return {
         "id": user_id, "name": profile.name,
-        "jobs": len(jobs),
+        "login": account["login"], "role": account["role"],
+        "jobs": app.state.store.rows("SELECT COUNT(*) AS n FROM jobs WHERE user_id=?", (user_id,))[0]["n"],
         "active_jobs": sum(job.status in ("queued", "running") for job in jobs),
     }
 
 
 @app.get("/users")
 async def get_users(actor: Browser = LOCAL_ADMIN):
-    if actor.user_id is not None:
+    if actor.role != "admin":
         return [user_info(actor.user_id)]
     return [user_info(user_id) for user_id in app.state.users]
 
@@ -358,13 +383,14 @@ async def get_users(actor: Browser = LOCAL_ADMIN):
 @app.post("/users", status_code=201, dependencies=[Depends(require_admin)])
 async def add_user(profile: UserProfile):
     user_id = uuid4().hex
+    app.state.store.execute("INSERT INTO users(id, name) VALUES (?, ?)", (user_id, profile.name))
     app.state.users[user_id] = profile
     return user_info(user_id)
 
 
 @app.get("/users/{user_id}")
 async def get_user(user_id: str, actor: Browser = LOCAL_ADMIN):
-    if actor.user_id is not None and actor.user_id != user_id:
+    if actor.role != "admin" and actor.user_id != user_id:
         raise HTTPException(404, "Пользователь не найден.")
     return user_info(user_id)
 
@@ -372,6 +398,7 @@ async def get_user(user_id: str, actor: Browser = LOCAL_ADMIN):
 @app.patch("/users/{user_id}", dependencies=[Depends(require_admin)])
 async def rename_user(user_id: str, profile: UserProfile):
     user_info(user_id)
+    app.state.store.execute("UPDATE users SET name=? WHERE id=?", (profile.name, user_id))
     app.state.users[user_id] = profile
     return user_info(user_id)
 
@@ -381,8 +408,11 @@ async def delete_user(user_id: str):
     profile = user_info(user_id)
     if user_id == DEFAULT_USER:
         raise HTTPException(409, "Системный профиль можно переименовать.")
+    if profile["role"] == "admin":
+        raise HTTPException(409, "Аккаунт администратора удалить нельзя.")
     if profile["jobs"]:
         raise HTTPException(409, "Сначала удали задания этого пользователя.")
+    app.state.store.execute("DELETE FROM users WHERE id=?", (user_id,))
     del app.state.users[user_id]
 
 
@@ -474,6 +504,16 @@ def job_snapshot(job, position=None):
     }
 
 
+def restore_job(snapshot):
+    job = Job(snapshot["job_id"], snapshot["total_blocks"], snapshot["counts"],
+              request=JobRequest(**snapshot["parameters"]))
+    for name in ("status", "worker_labels", "elapsed_ms", "cpu_time_ms", "cpu_percent", "rss_mib",
+                 "peak_rss_mib", "result_preview", "verified", "error", "preparation_ms", "compute_ms", "verification_ms"):
+        if name in snapshot:
+            setattr(job, name, snapshot[name])
+    return job
+
+
 @app.get("/queue", dependencies=[Depends(require_session)])
 async def queue_status():
     active = [job for job in app.state.jobs.values() if job.status in ("running", "queued")]
@@ -486,7 +526,7 @@ async def queue_status():
 
 @app.get("/jobs")
 async def list_jobs(user_id: str | None = None, actor: Browser = LOCAL_ADMIN):
-    if actor.user_id is not None:
+    if actor.role != "admin":
         user_id = actor.user_id
     pending = []
     finished = []
@@ -501,12 +541,16 @@ async def list_jobs(user_id: str | None = None, actor: Browser = LOCAL_ADMIN):
             pending.append(snapshot)
         else:
             finished.append(snapshot)
-    return pending + list(reversed(finished))
+    # Снимки в памяти содержат текущие метрики; завершённые записи читаем из БД.
+    history = app.state.store.history(user_id=user_id)
+    known = {row["job_id"] for row in pending + finished}
+    older = [job_snapshot(restore_job(row)) for row in history if row["job_id"] not in known]
+    return pending + list(reversed(finished)) + older
 
 
 @app.post("/jobs", status_code=202)
 async def create_job(request: JobRequest, response: Response, actor: Browser = LOCAL_ADMIN):
-    if actor.user_id is not None:
+    if actor.role != "admin":
         request = request.model_copy(update={"user_id": actor.user_id})
     total, workers = prepare_job(request)
     jobs = app.state.jobs
@@ -521,6 +565,7 @@ async def create_job(request: JobRequest, response: Response, actor: Browser = L
 
     job = Job(uuid4().hex, total, dict.fromkeys(workers, 0), request=request, workers=workers)
     jobs[job.job_id] = job
+    app.state.store.save_job(job)
     app.state.job_queue.put_nowait(job)
     response.headers["Location"] = f"/jobs/{job.job_id}"
     return job_snapshot(job, waiting + 1)
@@ -531,7 +576,7 @@ async def compare_modes(request: JobRequest, actor: Browser = LOCAL_ADMIN):
     """Ставит три одинаковые задачи для сравнения CPU, GPU и общей очереди."""
     if app.state.gpu is None:
         raise HTTPException(503, app.state.gpu_reason)
-    user_id = actor.user_id or request.user_id
+    user_id = request.user_id if actor.role == "admin" else actor.user_id
     requests = [request.model_copy(update={"mode": mode, "user_id": user_id})
                 for mode in ("cpu", "gpu", "auto")]
     for candidate in requests:
@@ -544,7 +589,11 @@ async def compare_modes(request: JobRequest, actor: Browser = LOCAL_ADMIN):
 
 def visible_job(job_id, actor):
     job = app.state.jobs.get(job_id)
-    if job is None or (actor.user_id is not None and actor.user_id != job.request.user_id):
+    if job is None:
+        rows = app.state.store.rows("SELECT snapshot FROM jobs WHERE id=?", (job_id,))
+        if rows:
+            job = restore_job(json.loads(rows[0]["snapshot"]))
+    if job is None or (actor.role != "admin" and actor.user_id != job.request.user_id):
         raise HTTPException(404, "Задание не найдено.")
     return job
 
@@ -568,13 +617,14 @@ async def edit_job(job_id: str, request: JobRequest, actor: Browser = LOCAL_ADMI
     job = visible_job(job_id, actor)
     if job.status != "queued":
         raise HTTPException(409, "Изменить можно только задание в очереди.")
-    if actor.user_id is not None:
+    if actor.role != "admin":
         request = request.model_copy(update={"user_id": actor.user_id})
     total, workers = prepare_job(request)
     job.request = request
     job.workers = workers
     job.total_blocks = total
     job.counts = dict.fromkeys(workers, 0)
+    app.state.store.save_job(job)
     return await get_job(job_id, actor)
 
 
@@ -584,4 +634,5 @@ async def delete_job(job_id: str, actor: Browser = LOCAL_ADMIN):
     if job.status == "running":
         raise HTTPException(409, "Дождись завершения расчёта.")
     job.status = "cancelled"
-    del app.state.jobs[job_id]
+    app.state.jobs.pop(job_id, None)
+    app.state.store.execute("DELETE FROM jobs WHERE id=?", (job_id,))

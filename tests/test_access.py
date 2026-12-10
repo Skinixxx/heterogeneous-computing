@@ -37,7 +37,7 @@ def test_invitation_creates_one_profile_and_limits_jobs_to_owner(monkeypatch):
             invitation = await create_invite(browser_request(admin))
             parsed = urlsplit(invitation["url"])
             assert parsed.netloc == "192.0.2.10:8000"
-            claim = InvitationClaim(name="Ирина", token=parsed.fragment.removeprefix("invite="))
+            claim = InvitationClaim(name="Ирина", login="irina", password="test-password-123", token=parsed.fragment.removeprefix("invite="))
             reply = Response()
             member = await claim_invite(claim, browser_request(), reply)
             principal = require_session(browser_request(reply))

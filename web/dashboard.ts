@@ -51,13 +51,26 @@ interface UserProfile {
   name: string;
   jobs: number;
   active_jobs: number;
+  login: string | null;
+  role: "admin" | "user";
 }
 
 interface BrowserSession {
-  role: "admin" | "member" | "guest";
+  role: "admin" | "user" | "guest";
   user_id: string | null;
   name: string | null;
   can_logout: boolean;
+  login: string | null;
+  setup_required: boolean;
+  setup_key_required: boolean;
+}
+
+interface Invitation {
+  id: string;
+  created: number;
+  expires: number;
+  status: "pending" | "used" | "revoked" | "expired";
+  used_by: string | null;
 }
 
 interface InviteLink {
@@ -108,7 +121,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...options });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(typeof body?.detail === "string" ? body.detail : "Проверь параметры расчёта.");
+    const field = Array.isArray(body?.detail) ? body.detail[0]?.loc?.at(-1) : null;
+    const messages: Record<string, string> = {
+      login: "Логин: от 3 до 32 символов, латинские буквы и цифры, точка, дефис или подчёркивание.",
+      password: "Пароль должен содержать от 10 до 128 символов.",
+      name: "Укажи имя от 1 до 48 символов."
+    };
+    throw new Error(typeof body?.detail === "string" ? body.detail : messages[field] ?? "Проверь поля формы.");
   }
   return response.status === 204 ? undefined as T : response.json();
 }
@@ -146,7 +165,14 @@ const dashboard = createApp({
     const session = ref<BrowserSession | null>(null);
     const isAdmin = computed(() => session.value?.role === "admin");
     const inviteToken = new URLSearchParams(window.location.hash.slice(1)).get("invite");
-    const authValue = ref("");
+    const authMode = ref(inviteToken ? "register" : "login");
+    const auth = reactive({ name: "", login: "", password: "", confirmation: "", token: "", invitation: "" });
+    const isSetup = computed(() => !!session.value?.setup_required);
+    const isRegistration = computed(() => isSetup.value || authMode.value === "register");
+    const invitations = ref<Invitation[]>([]);
+    const invitationLabels = { pending: "Ожидает", used: "Использован", revoked: "Отозван", expired: "Истёк" };
+    const personalJobs = ref<JobSnapshot[]>([]);
+    const accountError = ref("");
     const authError = ref("");
     const authBusy = ref(false);
     const inviteOpen = ref(false);
@@ -244,18 +270,32 @@ const dashboard = createApp({
     async function signIn() {
       if (authBusy.value) return;
       authError.value = "";
+      if (isRegistration.value && auth.password !== auth.confirmation) {
+        authError.value = "Пароли не совпадают.";
+        return;
+      }
       authBusy.value = true;
       try {
-        if (inviteToken) {
-          await request<BrowserSession>("/invites/claim",
-            jsonOptions("POST", { token: inviteToken, name: authValue.value.trim() }));
-          window.location.replace(window.location.pathname + window.location.search);
-        } else {
-          await request<BrowserSession>("/session/admin", jsonOptions("POST", { token: authValue.value }));
-          window.location.reload();
+        let token = inviteToken ?? auth.invitation.trim();
+        if (!isSetup.value && isRegistration.value && token.includes("#")) {
+          token = new URLSearchParams(token.split("#", 2)[1]).get("invite") ?? "";
         }
+        if (!isSetup.value && isRegistration.value && !token) {
+          authError.value = "Укажи ссылку-приглашение от администратора.";
+          return;
+        }
+        const path = isSetup.value ? "/session/setup" : isRegistration.value ? "/invites/claim" : "/session/login";
+        await request<BrowserSession>(path, jsonOptions("POST", {
+          login: auth.login.trim(), password: auth.password,
+          ...(isRegistration.value ? { name: auth.name.trim(), token: isSetup.value ? auth.token : token } : {})
+        }));
+        window.location.replace(window.location.pathname + window.location.search);
       } catch (failure) {
         authError.value = failure instanceof Error ? failure.message : "Не удалось войти.";
+        // Если другой администратор завершил настройку в соседней вкладке, показываем обычный вход.
+        if (isSetup.value) {
+          session.value = await request<BrowserSession>("/session").catch(() => session.value);
+        }
       } finally {
         authBusy.value = false;
       }
@@ -278,12 +318,46 @@ const dashboard = createApp({
         invite.value = await request<InviteLink>("/invites", { method: "POST" });
         copyNotice.value = "";
         inviteOpen.value = true;
+        await refreshAccount();
       } catch (failure) {
         usersError.value = failure instanceof Error ? failure.message : "Не удалось создать приглашение.";
       } finally {
         inviteBusy.value = false;
       }
     }
+
+    async function refreshAccount() {
+      try {
+        if (session.value?.user_id) {
+          personalJobs.value = await request<JobSnapshot[]>(`/jobs?user_id=${encodeURIComponent(session.value.user_id)}`);
+        }
+        if (isAdmin.value) invitations.value = await request<Invitation[]>("/invites");
+        accountError.value = "";
+      } catch (failure) {
+        accountError.value = failure instanceof Error ? failure.message : "Не удалось обновить кабинет.";
+      }
+    }
+
+    async function revokeInvite(id: string) {
+      try {
+        await request<void>(`/invites/${id}`, { method: "DELETE" });
+        await refreshAccount();
+      } catch (failure) {
+        accountError.value = failure instanceof Error ? failure.message : "Не удалось отозвать приглашение.";
+      }
+    }
+
+    function repeatJob(row: JobSnapshot) {
+      cancelJobEdit();
+      Object.assign(params, row.parameters, { user_id: session.value?.user_id ?? "local" });
+      activeTab.value = "jobs";
+    }
+
+    function formatDate(value: number) {
+      return new Date(value * 1000).toLocaleString("ru-RU");
+    }
+
+    watch(activeTab, (tab) => { if (tab === "account") void refreshAccount(); });
 
     async function copyInvite() {
       if (!invite.value) return;
@@ -480,7 +554,10 @@ const dashboard = createApp({
       void refreshMachines();
       void refreshUsers();
       void refreshJobs();
-      catalogueTimer = window.setInterval(() => { void refreshMachines(); void refreshUsers(); }, 3000);
+      catalogueTimer = window.setInterval(() => {
+        void refreshMachines(); void refreshUsers();
+        if (activeTab.value === "account") void refreshAccount();
+      }, 3000);
       jobTimer = window.setInterval(refreshJobs, 500);
       try {
         devices.value = await request<Devices>("/devices");
@@ -502,8 +579,9 @@ const dashboard = createApp({
       jobs, users, jobFilter, visibleJobs, queueCounts, statusTypes, modeLabels, usersError,
       editingJob, editQueuedJob, cancelJobEdit, showJob, useProfile, removeEntity,
       entityOpen, entity, entityTitle, entityError, entityBusy, showUserForm, showMachineForm, saveEntity,
-      session, isAdmin, inviteToken, authValue, authError, authBusy, signIn, logout,
+      session, isAdmin, inviteToken, auth, authMode, isSetup, isRegistration, authError, authBusy, signIn, logout,
       inviteOpen, invite, inviteBusy, issueInvite, copyInvite, copyNotice,
+      invitations, invitationLabels, personalJobs, accountError, refreshAccount, revokeInvite, repeatJob, formatDate,
       compareModes, comparisonRows, speedup
     };
   }

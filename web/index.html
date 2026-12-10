@@ -72,7 +72,7 @@
     .entity-form { display: grid; grid-template-columns: 1fr; gap: .9rem; }
     .entity-form .muted { margin: 0; }
     .profile-note { margin: .3rem 0 0; }
-    .session-bar { display: flex; align-items: center; justify-content: flex-end; gap: .75rem; margin-bottom: .65rem; }
+    .session-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .75rem; margin-bottom: .65rem; }
     .auth-panel { width: min(100%, 28rem); margin: 2rem auto; }
     .auth-panel .el-button { justify-self: start; }
     .invite-copy { display: flex; align-items: center; flex-wrap: wrap; gap: .6rem; }
@@ -88,18 +88,36 @@
   </header>
   <main id="dashboard" v-cloak>
     <section v-if="inviteToken || session?.role === 'guest'" class="auth-panel">
-      <h2>{{ inviteToken ? "Принять приглашение" : "Вход в панель" }}</h2>
-      <p class="muted">{{ inviteToken ? "Укажи имя, которое будет видно в очереди заданий." : "Войди с ключом владельца или открой ссылку-приглашение." }}</p>
+      <h2>{{ isSetup ? "Создать аккаунт администратора" : isRegistration ? "Регистрация по приглашению" : "Вход в панель" }}</h2>
+      <el-radio-group v-if="!isSetup" v-model="authMode" aria-label="Вход или регистрация">
+        <el-radio-button value="login">Вход</el-radio-button>
+        <el-radio-button value="register">Регистрация</el-radio-button>
+      </el-radio-group>
+      <p class="muted">{{ isSetup ? "Настрой свой аккаунт. Он получит права администратора и сможет приглашать пользователей." : isRegistration ? "Создай аккаунт по приглашению администратора, чтобы запускать расчёты и сохранять результаты." : "Введи логин и пароль. Для регистрации нужна ссылка-приглашение от администратора." }}</p>
       <form class="entity-form" @submit.prevent="signIn">
-        <label v-if="inviteToken">Имя
-          <el-input v-model="authValue" aria-label="Имя" :maxlength="48" autocomplete="nickname"></el-input>
+        <label v-if="isRegistration && !isSetup && !inviteToken">Ссылка-приглашение
+          <el-input v-model="auth.invitation" aria-label="Ссылка-приглашение" autocomplete="off" required></el-input>
         </label>
-        <label v-else>Ключ владельца
-          <el-input v-model="authValue" type="password" aria-label="Ключ владельца" autocomplete="current-password"></el-input>
+        <label v-if="isRegistration">Имя
+          <el-input v-model="auth.name" aria-label="Имя" :maxlength="48" autocomplete="nickname" required></el-input>
+        </label>
+        <label>Логин
+          <el-input v-model="auth.login" aria-label="Логин" :maxlength="32" autocomplete="username" required></el-input>
+          <span v-if="isRegistration" class="muted">3–32 символа: латинские буквы, цифры, точка, дефис или подчёркивание.</span>
+        </label>
+        <label>Пароль
+          <el-input v-model="auth.password" type="password" show-password aria-label="Пароль" :maxlength="128" :minlength="10" :autocomplete="isRegistration ? 'new-password' : 'current-password'" required></el-input>
+          <span v-if="isRegistration" class="muted">От 10 до 128 символов.</span>
+        </label>
+        <label v-if="isRegistration">Повторите пароль
+          <el-input v-model="auth.confirmation" type="password" aria-label="Повторите пароль" :maxlength="128" autocomplete="new-password" required></el-input>
+        </label>
+        <label v-if="isSetup && session?.setup_key_required">Ключ владельца
+          <el-input v-model="auth.token" type="password" aria-label="Ключ владельца" autocomplete="off" required></el-input>
         </label>
         <el-alert v-if="authError" :title="authError" type="error" :closable="false"></el-alert>
-        <el-button type="primary" native-type="submit" :loading="authBusy" :disabled="!authValue.trim()">
-          {{ inviteToken ? "Присоединиться" : "Войти" }}
+        <el-button type="primary" native-type="submit" :loading="authBusy">
+          {{ isSetup ? "Создать администратора" : isRegistration ? "Зарегистрироваться" : "Войти" }}
         </el-button>
       </form>
     </section>
@@ -107,10 +125,54 @@
     <template v-else-if="session">
     <div v-if="session.can_logout" class="session-bar">
       <el-tag effect="plain">{{ session.name ?? "Владелец панели" }}</el-tag>
+      <el-tag :type="isAdmin ? 'warning' : 'info'">{{ isAdmin ? "Администратор" : "Пользователь" }}</el-tag>
+      <el-button text @click="activeTab = 'account'">Личный кабинет</el-button>
       <el-button text @click="logout">Выйти</el-button>
     </div>
     <el-alert v-if="authError" :title="authError" type="error" :closable="false"></el-alert>
     <el-tabs v-model="activeTab" aria-label="Разделы панели">
+    <el-tab-pane label="Личный кабинет" name="account">
+      <section>
+        <div class="machines-heading">
+          <div>
+            <h2>{{ session.name ?? "Администратор" }}</h2>
+            <p class="muted">{{ session.login ? '@' + session.login + ' · ' : '' }}{{ isAdmin ? "Администратор" : "Пользователь" }}</p>
+          </div>
+          <el-button @click="refreshAccount">Обновить</el-button>
+        </div>
+        <el-alert v-if="accountError" :title="accountError" type="error" :closable="false"></el-alert>
+        <h3>Мои расчёты</h3>
+        <p class="muted">Последние 100 сохранённых заданий. Параметры можно использовать для нового запуска.</p>
+        <el-table :data="personalJobs" stripe empty-text="Вы ещё не запускали расчёты" aria-label="Мои расчёты">
+          <el-table-column label="Задание" min-width="160">
+            <template #default="{ row }">#{{ row.job_id.slice(0, 8) }} · {{ row.parameters.operation === 'matmul' ? "Матрицы" : "Массивы" }} {{ row.parameters.size }}</template>
+          </el-table-column>
+          <el-table-column label="Режим" min-width="130"><template #default="{ row }">{{ modeLabels[row.parameters.mode] }}</template></el-table-column>
+          <el-table-column label="Статус" min-width="140"><template #default="{ row }">{{ labels[row.status] }}</template></el-table-column>
+          <el-table-column label="Вычисление" min-width="130"><template #default="{ row }">{{ formatMetric(row.compute_ms, 'мс') }}</template></el-table-column>
+          <el-table-column label="Действия" min-width="170"><template #default="{ row }">
+            <el-button link type="primary" @click="showJob(row); activeTab = 'jobs'">Результат</el-button>
+            <el-button link type="primary" @click="repeatJob(row)">Повторить</el-button>
+          </template></el-table-column>
+        </el-table>
+      </section>
+      <section v-if="isAdmin" class="queue-panel">
+        <div class="machines-heading">
+          <div><h2>Приглашения пользователей</h2><p class="muted">Одноразовые ссылки действуют час. Новый аккаунт получает роль пользователя.</p></div>
+          <el-button type="primary" :loading="inviteBusy" @click="issueInvite">Создать приглашение</el-button>
+        </div>
+        <el-alert v-if="usersError" :title="usersError" type="error" :closable="false"></el-alert>
+        <el-table :data="invitations" stripe empty-text="Приглашений пока нет" aria-label="Приглашения пользователей">
+          <el-table-column label="Создано" min-width="170"><template #default="{ row }">{{ formatDate(row.created) }}</template></el-table-column>
+          <el-table-column label="Действует до" min-width="170"><template #default="{ row }">{{ formatDate(row.expires) }}</template></el-table-column>
+          <el-table-column label="Статус" min-width="120"><template #default="{ row }">{{ invitationLabels[row.status] }}</template></el-table-column>
+          <el-table-column prop="used_by" label="Пользователь" min-width="140"></el-table-column>
+          <el-table-column label="Действия" min-width="100"><template #default="{ row }">
+            <el-button v-if="row.status === 'pending'" link type="danger" @click="revokeInvite(row.id)">Отозвать</el-button>
+          </template></el-table-column>
+        </el-table>
+      </section>
+    </el-tab-pane>
     <el-tab-pane label="Вычисления" name="jobs">
     <section>
       <h2>{{ editingJob ? "Редактирование задания" : "Новое задание" }}</h2>
@@ -281,7 +343,6 @@
             <p class="muted">Выбери профиль, чтобы отправить задание от его имени.</p>
           </div>
           <div class="actions">
-            <el-button @click="showUserForm()">Добавить пользователя</el-button>
             <el-button type="primary" :loading="inviteBusy" @click="issueInvite">Создать приглашение</el-button>
           </div>
         </div>
@@ -294,13 +355,14 @@
             </template>
           </el-table-column>
           <el-table-column prop="active_jobs" label="Активные" width="100"></el-table-column>
+          <el-table-column label="Роль" min-width="150"><template #default="{ row }">{{ row.role === 'admin' ? "Администратор" : "Пользователь" }}</template></el-table-column>
           <el-table-column prop="jobs" label="Всего заданий" width="130"></el-table-column>
           <el-table-column label="Действия" min-width="265">
             <template #default="{ row }">
               <div class="actions">
                 <el-button link type="primary" @click="useProfile(row)">Выбрать</el-button>
                 <el-button link type="primary" @click="showUserForm(row)">Переименовать</el-button>
-                <el-button v-if="row.id !== 'local'" link type="danger"
+                <el-button v-if="row.id !== 'local' && row.role !== 'admin'" link type="danger"
                   @click="removeEntity('users', row.id, 'Удалить профиль «' + row.name + '»?')">Удалить</el-button>
               </div>
             </template>
@@ -388,7 +450,7 @@
       </template>
     </el-dialog>
     <el-dialog v-model="inviteOpen" title="Ссылка-приглашение" width="min(32rem, calc(100vw - 2rem))">
-      <p class="muted">Ссылка действует {{ Math.floor((invite?.expires_in ?? 0) / 60) }} мин. После входа по ней будет создан один профиль.</p>
+      <p class="muted">Ссылка действует {{ Math.floor((invite?.expires_in ?? 0) / 60) }} мин. Пользователь сам задаст логин и пароль. Скопируй ссылку сейчас: она показывается только при создании.</p>
       <label>Ссылка для нового пользователя
         <el-input id="invite-url" :model-value="invite?.url ?? ''" readonly aria-label="Ссылка для нового пользователя"></el-input>
       </label>

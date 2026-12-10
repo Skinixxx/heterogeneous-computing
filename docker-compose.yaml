@@ -8,6 +8,9 @@ services:
       HETERO_AGENT_TOKEN: ${HETERO_AGENT_TOKEN:-}
       HETERO_PUBLIC_URL: ${HETERO_PUBLIC_URL:-}
       HETERO_PUBLISHED_BIND: ${HETERO_BIND:-127.0.0.1}
+      HETERO_DB_PATH: /app/data/platform.sqlite3
+    volumes:
+      - platform-data:/app/data
     ports:
       - "${HETERO_BIND:-127.0.0.1}:${HETERO_PORT:-8000}:8000"
     healthcheck:
@@ -33,3 +36,4 @@ services:
 
 volumes:
   agent-state:
+  platform-data:

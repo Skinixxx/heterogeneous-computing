@@ -16,12 +16,13 @@ RUN apt-get update \
     && useradd --system --gid hetero hetero
 COPY requirements.txt requirements-gpu.txt ./
 RUN python -m pip install --no-cache-dir -r requirements.txt
-COPY access.py app.py compute.py fpga.py gpu.py machines.py scheduler.py utils.py ./
+COPY access.py app.py compute.py fpga.py gpu.py machines.py scheduler.py storage.py utils.py ./
 COPY rtl/ ./rtl/
 COPY web/index.html ./web/
 COPY web/assets/Vue-LICENSE.txt web/assets/vue.esm-browser.prod.js ./web/assets/
 COPY --from=frontend /build/assets/ ./web/assets/
 EXPOSE 8000
+RUN install -d -o hetero -g hetero /app/data
 CMD ["python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
 
 FROM runtime AS gpu
