@@ -13,6 +13,7 @@ __pycache__/
 !/.env.example
 
 # Локальная методичка и вывод сборки
+/docs/
 /*.pdf
 /node_modules/
 /web/assets/dashboard.js
